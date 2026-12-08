@@ -200,7 +200,7 @@ typedef struct cf_filter_options_s	// All filter options in one structure
   pdftopdf_booklet_mode_t booklet;
 					// "booklet" or "imposition-template" value
   int		booklet_signature;
-					// "booklet-signature" value, in sheets; -1 means all pages
+					// "booklet-signature" value, in pages; -1 means all pages
   ippopt_error_sheet_t job_error_sheet;	// "job-error-sheet" value
   char		job_name[256];		// "job-name" value
   char		job_originating_user_name[256];
@@ -216,12 +216,15 @@ typedef struct cf_filter_options_s	// All filter options in one structure
   cf_filter_handling_t multiple_document_handling;
 					// "multiple-document-handling" value
   int		number_up;		// "number-up" value
+  char		number_up_layout[8];	// "number-up-layout" value
   cf_filter_orient_t orientation_requested;	// "orientation-requested" value
   char		output_bin[128];	// "output-bin" value
   cups_array_t	*overrides;		// "overrides" value(s)
   cf_filter_delivery_t page_delivery;	// "page-delivery" value
+  size_t	num_input_page_ranges;	// Number of "input-page-ranges" values
+  cf_filter_range_t *input_page_ranges;	// "input-page-ranges" values
   size_t	num_page_ranges;	// Number of "page-ranges" values
-  cf_filter_range_t page_ranges[100];	// "page-ranges" values
+  cf_filter_range_t *page_ranges;	// "page-ranges" values
   cf_filter_page_set_t page_set;	// "page-set" value(odd, even, all)
   char		print_color_mode[128];	// "print-color-mode" value
   char		print_content_optimize[128];
@@ -235,6 +238,7 @@ typedef struct cf_filter_options_s	// All filter options in one structure
   bool 		reverse_order;		// "output-order" value
   cups_media_t	separator_media;	// "separator-sheets" "media" or "media-col" value
   char		sides[128];		// "sides" value
+  bool          even_duplex;           	// "even-duplex" value
   bool          mirror;                	// "mirror" value
   char          page_border[128];      	// "page-border" value
   int           page_top, page_left,   	// Margin values
@@ -254,10 +258,10 @@ typedef struct cf_filter_options_s	// All filter options in one structure
 // Functions...
 //
 
-extern bool		cfFilterOptionsIsPageInRange(cf_filter_options_t *ippo, int page);
-extern void		cfFilterOptionsDelete(cf_filter_options_t *ippo);
-extern cf_filter_orient_t	ippOptionGetOverrides(cf_filter_options_t *ippo, int document, int page, cups_media_t *media);
-extern cf_filter_options_t  *cfFilterOptionsCreate(size_t num_options, cups_option_t *options);
+extern bool		_cfFilterOptionsIsInputPageInRange(cf_filter_options_t *ippo, int page);
+extern bool		_cfFilterOptionsIsPageInRange(cf_filter_options_t *ippo, int page);
+extern void		_cfFilterOptionsDelete(cf_filter_options_t *ippo);
+extern cf_filter_options_t  *_cfFilterOptionsCreate(size_t num_options, cups_option_t *options);
 
 
 #endif // !IPP_OPTIONS_H

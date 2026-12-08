@@ -35,6 +35,7 @@
 #include <cupsfilters/image-private.h>
 #include <cupsfilters/libcups2-private.h>
 #include <unistd.h>
+#include <stdint.h>
 #include <math.h>
 #include <signal.h>
 #include <string.h>
@@ -45,7 +46,7 @@
 // Types...
 //
 
-typedef struct                  // **** Document information ****
+typedef struct                  // **** Document information **** @private@
 {
   int	Flip,			// Flip/mirror pages
         XPosition,		// Horizontal position on page
@@ -335,12 +336,6 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
   doc.logdata = data->logdata;
 
   //
-  // Option list...
-  //
-
-  num_options = cfJoinJobOptionsAndAttrs(data, num_options, &options);
-
-  //
   // Open the input data stream specified by the inputfd ...
   //
 
@@ -414,6 +409,8 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
   //
   // Process job options...
   //
+
+  num_options = cfJoinJobOptionsAndAttrs(data, num_options, &options);
 
   cfRasterPrepareHeader(&header, data, outformat,
 			CF_FILTER_OUT_FORMAT_CUPS_RASTER, 0, &cspace);
@@ -708,6 +705,7 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
 	  unlink(tempfile);
 	if (fp)
 	  fclose(fp);
+	cupsFreeOptions(num_options, options);
 	return(1);
 	break;
   }
@@ -962,10 +960,12 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
       posh = (1 - doc.YPosition) * posh;
       // Check whether the unprintable margins hide away a part of the image,
       // if so, correct the image cut
+      int pdir = (doc.Orientation >= 2) ? -1 : 1;
       if (doc.Orientation & 1)
       {
 	float margin, cutoff;
-	margin = (doc.PageLength - final_w * 72.0 / img->xppi) / 2;
+	margin = (1 + pdir * doc.XPosition) *
+		 (doc.PageLength - final_w * 72.0 / img->xppi) / 2;
 	if (margin >= doc.PageBottom)
 	  doc.PageBottom = margin;
 	else
@@ -979,7 +979,8 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
 	  doc.PageTop = margin;
 	else
 	  final_w -= (margin - doc.PageTop) * img->xppi / 72.0;
-	margin = (doc.PageWidth - final_h * 72.0 / img->yppi) / 2;
+	margin = (1 + pdir * doc.YPosition) *
+		 (doc.PageWidth - final_h * 72.0 / img->yppi) / 2;
 	if (margin >= doc.PageLeft)
 	  doc.PageLeft = margin;
 	else
@@ -997,7 +998,8 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
       else
       {
 	float margin, cutoff;
-	margin = (doc.PageLength - final_h * 72.0 / img->yppi) / 2;
+	margin = (1 + pdir * doc.YPosition) *
+		 (doc.PageLength - final_h * 72.0 / img->yppi) / 2;
 	if (margin >= doc.PageBottom)
 	  doc.PageBottom = margin;
 	else
@@ -1011,7 +1013,8 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
 	  doc.PageTop = margin;
 	else
 	  final_h -= (margin - doc.PageTop) * img->yppi / 72.0;
-	margin = (doc.PageWidth - final_w * 72.0 / img->xppi) / 2;
+	margin = (1 + pdir * doc.XPosition) *
+		 (doc.PageWidth - final_w * 72.0 / img->xppi) / 2;
 	if (margin >= doc.PageLeft)
 	  doc.PageLeft = margin;
 	else
@@ -1041,6 +1044,7 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
   {
     if (log) log(ld, CF_LOGLEVEL_ERROR,
 		 "cfFilterImageToRaster: The print file could not be opened.");
+    cupsFreeOptions(num_options, options);
     return (1);
   }
 
@@ -1353,14 +1357,11 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
       header.HWResolution[1];
   }
   {
-    // header.cupsBitsPerPixel and header.cupsWidth are both unsigned (32-bit);
-    // an extreme HWResolution/page-size combination from the PPD can make
-    // their product wrap before the +7/8 rounds it down to bytes, handing
-    // the formatter a cupsBytesPerLine far smaller than the row it actually
-    // writes. Compute in a wider type and reject the page instead of
-    // silently wrapping.
-    size_t bytes_per_line = ((size_t)header.cupsBitsPerPixel *
-			      (size_t)header.cupsWidth + 7) / 8;
+    // header.cupsBitsPerPixel and header.cupsWidth are both unsigned (32-bit).
+    // size_t is 32 bits on the armv7 CI hosts, so the product wraps there
+    // and the page is accepted with a short row. Count the bytes in 64 bits.
+    uint64_t bytes_per_line = ((uint64_t)header.cupsBitsPerPixel *
+			       (uint64_t)header.cupsWidth + 7) / 8;
 
     if (header.cupsColorOrder == CUPS_ORDER_BANDED)
       bytes_per_line *= header.cupsNumColors;
@@ -1370,8 +1371,9 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
       if (log)
 	log(ld, CF_LOGLEVEL_ERROR,
 	    "cfFilterImageToRaster: Unsupported output dimensions (row would "
-	    "need %zu bytes).", bytes_per_line);
+	    "need %llu bytes).", (unsigned long long)bytes_per_line);
       cfImageClose(img);
+      cupsFreeOptions(num_options, options);
       return (1);
     }
 
@@ -1588,6 +1590,8 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
      !strcasecmp(val, "false") || !strcasecmp(val, "off") ||
      !strcasecmp(val, "no"));
 
+  cupsFreeOptions(num_options, options);
+
   if (doc.Copies > 1 && !slowcollate && !slowcopies)
   {
     header.Collate   = (cups_bool_t)doc.Collate;
@@ -1649,7 +1653,28 @@ cfFilterImageToRaster(int inputfd,         // I - File descriptor input stream
 	"cfFilterImageToRaster: img->colorspace = %d", img->colorspace);
   }
 
-  row = malloc(2 * header.cupsBytesPerLine);
+  // cupsBytesPerLine is a 32-bit field. The row holds two of them, and
+  // "2 * header.cupsBytesPerLine" is evaluated in that 32-bit type, so a
+  // line of 2^31 bytes asks malloc() for 0 bytes. blank_line() also keeps
+  // the count in an int, so anything above INT_MAX cannot be formatted.
+  if (header.cupsBytesPerLine > INT_MAX)
+  {
+    if (log) log(ld, CF_LOGLEVEL_ERROR,
+		 "cfFilterImageToRaster: Row of %u bytes does not fit.",
+		 header.cupsBytesPerLine);
+    cfImageClose(img);
+    return (1);
+  }
+
+  if ((row = malloc(2 * (size_t)header.cupsBytesPerLine)) == NULL)
+  {
+    if (log) log(ld, CF_LOGLEVEL_ERROR,
+		 "cfFilterImageToRaster: Unable to allocate memory for "
+		 "%u-byte raster row.", header.cupsBytesPerLine);
+    cfImageClose(img);
+    return (1);
+  }
+
   ras = cupsRasterOpen(outputfd, CUPS_RASTER_WRITE);
 
   for (i = 0, page = 1; i < doc.Copies; i ++)

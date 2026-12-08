@@ -27,14 +27,14 @@
 #include <unistd.h>
 
 
-extern char **environ;      // Environment variables for filter functions
+extern char **environ;      // Environment variables for filter functions @private@
 
 
 //
 // Type definitions
 //
 
-typedef struct filter_function_pid_s    // Filter in filter chain
+typedef struct filter_function_pid_s    // Filter in filter chain @private@
 {
   char          *name;                  // Filter executable name
   int           pid;                    // PID of filter process
@@ -287,6 +287,8 @@ cfFilterAddEnvVar(char *name,      // I - Name of environment variable to set
       return (-1);
     name_len = p - name;
     p = strdup(name);
+    if (!p)
+      return (-1);
   }
   else
   {
@@ -294,6 +296,8 @@ cfFilterAddEnvVar(char *name,      // I - Name of environment variable to set
     name_len = strlen(name);
     p = (char *)calloc(strlen(name) + (value ? strlen(value) : 0) + 2,
 		       sizeof(char));
+    if (!p)
+      return (-1);
     sprintf(p, "%s=%s", name, (value ? value : ""));
   }
 
@@ -309,7 +313,16 @@ cfFilterAddEnvVar(char *name,      // I - Name of environment variable to set
       }
 
   // Add the variable as new item to the list
-  *env = (char **)realloc(*env, (i + 2) * sizeof(char *));
+  {
+    char **tmp_env = (char **)realloc(*env, (i + 2) * sizeof(char *));
+
+    if (!tmp_env)
+    {
+      free(p);
+      return (-1);
+    }
+    *env = tmp_env;
+  }
   (*env)[i] = p;
   (*env)[i + 1] = NULL;
   return (i);
@@ -635,8 +648,7 @@ cfFilterChain(int inputfd,         // I - File descriptor input stream
   char          buf[4096];
   ssize_t       bytes;
   cups_array_t	*pids;		     // Executed filters array
-  filter_function_pid_t	*pid_entry,  // Entry in executed filters array
-		key;		     // Search key for filters
+  filter_function_pid_t	*pid_entry;  // Entry in executed filters array
   cf_logfunc_t log = data->logfunc;
   void          *ld = data->logdata;
   cf_filter_iscanceledfunc_t iscanceled = data->iscanceledfunc;
@@ -705,6 +717,12 @@ cfFilterChain(int inputfd,         // I - File descriptor input stream
 
   pids            = cupsArrayNew((cups_array_cb_t)compare_filter_pids, NULL,
 				 NULL, 0, NULL, NULL);
+  if (!pids)
+  {
+    close(inputfd);
+    close(outputfd);
+    return (1);
+  }
   current         = 0;
   filterfds[0][0] = inputfd;
   filterfds[0][1] = -1;
@@ -736,7 +754,8 @@ cfFilterChain(int inputfd,         // I - File descriptor input stream
 		     "cfFilterChain: Could not create pipe for output of %s: %s",
 		     filter->name ? filter->name : "Unspecified filter",
 		     strerror(errno));
-	return (1);
+        retval = 1;
+        break;
       }
       fcntl_add_cloexec(filterfds[1 - current][0]);
       fcntl_add_cloexec(filterfds[1 - current][1]);
@@ -744,8 +763,18 @@ cfFilterChain(int inputfd,         // I - File descriptor input stream
     else
       filterfds[1 - current][1] = outputfd;
 
+    pid_entry = malloc(sizeof(filter_function_pid_t));
+    if (!pid_entry)
+    {
+      if (log) log(ld, CF_LOGLEVEL_ERROR,
+		   "cfFilterChain: Unable to allocate filter PID entry");
+      retval = 1;
+      break;
+    }
+
     if ((pid = fork()) == 0)
     {
+      free(pid_entry);
       //
       // Child process goes here...
       //
@@ -786,10 +815,16 @@ cfFilterChain(int inputfd,         // I - File descriptor input stream
 		   "cfFilterChain: %s (PID %d) started.",
 		   filter->name ? filter->name : "Unspecified filter", pid);
 
-      pid_entry = malloc(sizeof(filter_function_pid_t));
       pid_entry->pid = pid;
       pid_entry->name = filter->name ? filter->name : "Unspecified filter";
-      cupsArrayAdd(pids, pid_entry);
+      if (!cupsArrayAdd(pids, pid_entry))
+      {
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR);
+        free(pid_entry);
+        retval = 1;
+        break;
+      }
     }
     else
     {
@@ -797,6 +832,8 @@ cfFilterChain(int inputfd,         // I - File descriptor input stream
 		   "cfFilterChain: Could not fork to start %s: %s",
 		   filter->name ? filter->name : "Unspecified filter",
 		   strerror(errno));
+      free(pid_entry);
+      retval = 1;
       break;
     }
 
@@ -815,6 +852,9 @@ cfFilterChain(int inputfd,         // I - File descriptor input stream
     close(filterfds[1][0]);
   if (filterfds[1][1] > 1)
     close(filterfds[1][1]);
+  if (outputfd > 1 && outputfd != filterfds[0][1] &&
+      outputfd != filterfds[1][1])
+    close(outputfd);
 
   //
   // Start dynamic timeout clock on first filter exit.  When a filter
@@ -825,77 +865,99 @@ cfFilterChain(int inputfd,         // I - File descriptor input stream
   time_t first_exit_time = 0;
   while (cupsArrayGetCount(pids) > 0)
   {
-    pid = waitpid(-1, &status, WNOHANG);
-    if (pid == 0)
+    int reaped = 0;
+    int canceled = 0;
+
+    for (int idx = 0; idx < cupsArrayGetCount(pids); )
+    {
+      pid_entry = (filter_function_pid_t *)cupsArrayGetElement(pids, idx);
+      if (!pid_entry)
+        break;
+
+      pid = waitpid(pid_entry->pid, &status, WNOHANG);
+      if (pid == 0)
+      {
+        idx ++;
+      }
+      else if (pid < 0)
+      {
+        if (errno == EINTR)
+        {
+          if (iscanceled && iscanceled(icd))
+          {
+            if (log) log(ld, CF_LOGLEVEL_DEBUG,
+                         "cfFilterChain: Job canceled, killing filters ...");
+            for (pid_entry = (filter_function_pid_t *)cupsArrayGetFirst(pids);
+                 pid_entry;
+                 pid_entry = (filter_function_pid_t *)cupsArrayGetNext(pids))
+            {
+              kill(pid_entry->pid, SIGTERM);
+              free(pid_entry);
+            }
+            canceled = 1;
+            break;
+          }
+          continue;
+        }
+        else
+        {
+          cupsArrayRemove(pids, pid_entry);
+          free(pid_entry);
+        }
+      }
+      else
+      {
+        reaped = 1;
+        cupsArrayRemove(pids, pid_entry);
+        if (status)
+        {
+          if (WIFEXITED(status))
+          {
+            if (log) log(ld, CF_LOGLEVEL_ERROR,
+                         "cfFilterChain: %s (PID %d) stopped with status %d",
+                         pid_entry->name, pid, WEXITSTATUS(status));
+            if (WEXITSTATUS(status))
+              retval = 1;
+          }
+          else
+          {
+            if (log) log(ld, CF_LOGLEVEL_ERROR,
+                         "cfFilterChain: %s (PID %d) crashed on signal %d",
+                         pid_entry->name, pid, WTERMSIG(status));
+          }
+          retval = 1;
+        }
+        else
+        {
+          if (log) log(ld, CF_LOGLEVEL_INFO,
+                       "cfFilterChain: %s (PID %d) exited with no errors.",
+                       pid_entry->name, pid);
+        }
+        free(pid_entry);
+        if (retval && !first_exit_time)
+          first_exit_time = time(NULL);
+      }
+    }
+
+    if (canceled || cupsArrayGetCount(pids) == 0)
+      break;
+
+    if (!reaped)
     {
       if (first_exit_time && (time(NULL) - first_exit_time) > 60)
       {
-	if (log) log(ld, CF_LOGLEVEL_ERROR,
-		     "cfFilterChain: Timeout expired, killing hanging filters ...");
-	for (pid_entry = (filter_function_pid_t *)cupsArrayGetFirst(pids);
-	     pid_entry;
-	     pid_entry = (filter_function_pid_t *)cupsArrayGetNext(pids))
+        if (log) log(ld, CF_LOGLEVEL_ERROR,
+                     "cfFilterChain: Timeout expired, killing hanging filters ...");
+        for (pid_entry = (filter_function_pid_t *)cupsArrayGetFirst(pids);
+             pid_entry;
+             pid_entry = (filter_function_pid_t *)cupsArrayGetNext(pids))
         {
-	  kill(pid_entry->pid, SIGTERM);
-	  free(pid_entry);
-	}
-	break;
+          kill(pid_entry->pid, SIGTERM);
+          free(pid_entry);
+        }
+        break;
       }
-      sleep(1);
-      continue;
-    }
-    else if (pid < 0)
-    {
-      if (errno == EINTR && iscanceled && iscanceled(icd))
-      {
-	if (log) log(ld, CF_LOGLEVEL_DEBUG,
-		     "cfFilterChain: Job canceled, killing filters ...");
-	for (pid_entry = (filter_function_pid_t *)cupsArrayGetFirst(pids);
-	     pid_entry;
-	     pid_entry = (filter_function_pid_t *)cupsArrayGetNext(pids))
-        {
-	  kill(pid_entry->pid, SIGTERM);
-	  free(pid_entry);
-	}
-	break;
-      }
-      else
-	continue;
-    }
-    else
-    {
-      key.pid = pid;
-      if ((pid_entry = (filter_function_pid_t *)cupsArrayFind(pids, &key)) != NULL)
-      {
-	cupsArrayRemove(pids, pid_entry);
-	if (status)
-        {
-	  if (WIFEXITED(status))
-          {
-	    if (log) log(ld, CF_LOGLEVEL_ERROR,
-			 "cfFilterChain: %s (PID %d) stopped with status %d",
-			 pid_entry->name, pid, WEXITSTATUS(status));
-	    if (WEXITSTATUS(status))
-	      retval = 1;
-	  }
-	  else
-          {
-	    if (log) log(ld, CF_LOGLEVEL_ERROR,
-			 "cfFilterChain: %s (PID %d) crashed on signal %d",
-			 pid_entry->name, pid, WTERMSIG(status));
-	  }
-	  retval = 1;
-	}
-	else
-        {
-	  if (log) log(ld, CF_LOGLEVEL_INFO,
-		       "cfFilterChain: %s (PID %d) exited with no errors.",
-		       pid_entry->name, pid);
-	}
-	free(pid_entry);
-	if (retval && !first_exit_time)
-	  first_exit_time = time(NULL);
-      }
+      usleep(10000);
     }
   }
 
@@ -925,7 +987,8 @@ sanitize_device_uri(const char *uri,	// I - Device URI
 
   // Copy the device URI to a temporary buffer so we can sanitize any auth
   // info in it...
-  strncpy(buf, uri, bufsize);
+  strncpy(buf, uri, bufsize - 1);
+  buf[bufsize - 1] = '\0';
 
   // Find the end of the scheme:// part...
   if ((ptr = strchr(buf, ':')) != NULL)
@@ -1071,7 +1134,10 @@ cfFilterExternal(int inputfd,              // I - File descriptor input stream
   // Determine full path for the filter
   if (params->filter[0] == '/' ||
       (ptr1 = cfFilterGetEnvVar("CUPS_SERVERBIN", envp)) == NULL || !ptr1[0])
+  {
     strncpy(filter_path, params->filter, sizeof(filter_path) - 1);
+    filter_path[sizeof(filter_path) - 1] = '\0';
+  }
   else
     snprintf(filter_path, sizeof(filter_path), "%s/%s/%s", ptr1,
 	     params->exec_mode > 0 ? "backend" : "filter", params->filter);
@@ -1244,7 +1310,17 @@ cfFilterExternal(int inputfd,              // I - File descriptor input stream
     //
 
     argv = (char **)calloc(2, sizeof(char *));
+    if (!argv)
+    {
+      status = 1;
+      goto out;
+    }
     argv[0] = strdup((char *)params->filter);
+    if (!argv[0])
+    {
+      status = 1;
+      goto out;
+    }
     argv[1] = NULL;
   }
 
@@ -1523,21 +1599,54 @@ cfFilterExternal(int inputfd,              // I - File descriptor input stream
 
   while (pid > 0 || stderrpid > 0)
   {
-    if ((wpid = wait(&wstatus)) < 0)
+    int flags = (pid > 0 && stderrpid > 0) ? WNOHANG : 0;
+
+    wpid = 0;
+    if (pid > 0)
+    {
+      wpid = waitpid(pid, &wstatus, flags);
+      if (wpid < 0 && errno != EINTR)
+      {
+	pid = -1;
+	continue;
+      }
+    }
+    if (wpid == 0 && stderrpid > 0)
+    {
+      wpid = waitpid(stderrpid, &wstatus, flags);
+      if (wpid < 0 && errno != EINTR)
+      {
+	stderrpid = -1;
+	continue;
+      }
+    }
+
+    if (wpid < 0)
     {
       if (errno == EINTR && iscanceled && iscanceled(icd))
       {
 	if (log) log(ld, CF_LOGLEVEL_DEBUG,
 		     "cfFilterExternal (%s): Job canceled, killing %s ...",
 		     filter_name, params->exec_mode > 0 ? "backend" : "filter");
-	kill(pid, SIGTERM);
-	pid = -1;
-	kill(stderrpid, SIGTERM);
-	stderrpid = -1;
+	if (pid > 0)
+	{
+	  kill(pid, SIGTERM);
+	  pid = -1;
+	}
+	if (stderrpid > 0)
+	{
+	  kill(stderrpid, SIGTERM);
+	  stderrpid = -1;
+	}
 	break;
       }
       else
 	continue;
+    }
+    else if (wpid == 0)
+    {
+      usleep(10000);
+      continue;
     }
 
     // How did the filter terminate
@@ -1592,7 +1701,8 @@ cfFilterExternal(int inputfd,              // I - File descriptor input stream
   cupsFreeOptions(num_all_options, all_options);
   if (options_str)
     free(options_str);
-  free(argv[0]);
+  if (argv)
+    free(argv[0]);
   free(argv);
   for (i = 0; envp[i]; i ++)
     free(envp[i]);

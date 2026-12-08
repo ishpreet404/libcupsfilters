@@ -76,7 +76,7 @@
 #define PRE_COMPRESS
 
 // Compression method for providing data to PCLm Streams.
-typedef enum compression_method_e
+typedef enum compression_method_e	// @private@
 {
   DCT_DECODE = 0,         // JPEG compression
   FLATE_DECODE,           // zlib compression
@@ -86,14 +86,14 @@ typedef enum compression_method_e
 // Color conversion function
 typedef unsigned char *(*convert_function)(unsigned char *src,
 					   unsigned char *dst,
-					   unsigned int pixels);
+					   unsigned int pixels);	// @private@
 
 // Bit conversion function
 typedef unsigned char *(*bit_convert_function)(unsigned char *src,
 					       unsigned char *dst,
-					       unsigned int bytes);
+					       unsigned int bytes);	// @private@
 
-typedef struct pwgtopdf_doc_s                  // Document information
+typedef struct pwgtopdf_doc_s                  // Document information @private@
 {
   cmsHPROFILE          colorProfile;    // ICC Profile to be applied to PDF
   int                  cm_disabled;        // Flag raised if color management is disabled
@@ -104,10 +104,10 @@ typedef struct pwgtopdf_doc_s                  // Document information
   void                 *logdata;               // User data for logging function, can be NULL
   cf_filter_iscanceledfunc_t iscanceledfunc;   // Function returning 1 when job is canceled, NULL for not supporting stop on cancel
   void                 *iscanceleddata;        // User data for is-canceled function, can be NULL
-} pwgtopdf_doc_t;
+} pwgtopdf_doc_t;			// @private@
 
-// PDF info structure
-struct pdf_info{
+struct pdf_info				// PDF info structure @private@
+{
     pdfio_file_t *pdf;                // PDF file
     pdfio_dict_t *page_dict;          // Page dictionary for the current page
     pdfio_obj_t *page;                // Page object for the current page
@@ -154,6 +154,8 @@ struct pdf_info{
 
 //
 // 'init_pdf_info()' - initialise pwgtopdf conversion doc
+//
+// @private@
 //
 
 void 
@@ -203,15 +205,17 @@ init_pdf_info(struct pdf_info *info)  // initialise pwgtopdf conversion doc
   info->outformat = CF_FILTER_OUT_FORMAT_PDF;
 }
 
-// PDF color conversion function
 typedef void (*pdf_convert_function)(struct pdf_info *info,
-				     pwgtopdf_doc_t *doc);
+				     pwgtopdf_doc_t *doc);	// PDF color conversion function @private@
 
-// 
+//
 // 'free_pdf_info()' - Freeing the dynamically allocated memory
 //
+// @private@
+//
 
-void free_pdf_info(struct pdf_info *info)   // Freeing the dynamically allocated memory
+void
+free_pdf_info(struct pdf_info *info)	// I - PDF info structure to free
 {
   if (info->pclm_strip_height)
   {
@@ -361,6 +365,8 @@ no_color_conversion(unsigned char *src,
 // 'split_strings()' - Split a string to a vector of strings given some
 //                     delimiters
 //
+// @private@
+//
 
 char**                                // O - std::vector of std::string after splitting
     split_strings(const char *str,      // I - input string to be split
@@ -483,6 +489,8 @@ num_digits(int n)
 // 'int_to_fwstring()' - Convert a number to fixed width string by padding
 //                       with zeroes
 //
+// @private@
+//
 
 char*                       // O - converted string
 int_to_fwstring(int n,      // I - the integee which needs to be converted to string
@@ -512,9 +520,12 @@ create_pdf_file(struct pdf_info *info,
                 cf_filter_out_format_t outformat,
 		FILE *outputfp)
 {
-  char tmp_filename[] = "/tmp/tmpfileXXXXXX";
+  char tmp_filename[1024];
 
-  int tmp_fd = mkstemp(tmp_filename);
+  int tmp_fd = cupsCreateTempFd(NULL, NULL, tmp_filename,
+				sizeof(tmp_filename));
+  if (tmp_fd < 0)
+    return 1;
   close(tmp_fd);
 
   info->pdf = NULL;
@@ -535,32 +546,24 @@ create_pdf_file(struct pdf_info *info,
   return 0;
 }
 
-static pdfio_rect_t*
+static pdfio_rect_t
 make_real_box(double x1,
 	      double y1,
 	      double x2,
 	      double y2)
 {
-  pdfio_rect_t *rect = (pdfio_rect_t *)malloc(sizeof(pdfio_rect_t));
-  rect->x1 = x1;
-  rect->y1 = y1;
-  rect->x2 = x2;
-  rect->y2 = y2;
+  pdfio_rect_t rect = { x1, y1, x2, y2 };
  
   return rect; 
 }
 
-static pdfio_rect_t*
+static pdfio_rect_t
 make_integer_box(int x1,
 	      int y1,
 	      int x2,
 	      int y2)
 {
-  pdfio_rect_t *rect = (pdfio_rect_t *)malloc(sizeof(pdfio_rect_t));
-  rect->x1 = x1;
-  rect->y1 = y1;
-  rect->x2 = x2;
-  rect->y2 = y2;
+  pdfio_rect_t rect = { x1, y1, x2, y2 };
  
   return rect; 
 }
@@ -1215,7 +1218,7 @@ finish_page(struct pdf_info *info,
   {
     char transform_cmd[256];
     int bytes = snprintf(transform_cmd, sizeof(transform_cmd),
-                         "q\n%.2f 0 0 %.2f 0 0 cm\n/I Do\niQ\n",
+                         "q\n%.2f 0 0 %.2f 0 0 cm\n/I Do\nQ\n",
                          info->page_width, info->page_height);
     if (bytes < 0 || bytes >= (int)sizeof(transform_cmd) ||
         !pdfioStreamWrite(info->page_stream, transform_cmd, (size_t)bytes))
@@ -1477,19 +1480,18 @@ add_pdf_page(struct pdf_info *info,
   {
     pdfio_dict_t *content_dict = pdfioDictCreate(info->pdf);
     pdfioDictSetObj(page_dict, "Contents", pdfioFileCreateObj(info->pdf, content_dict));
-    pdfioDictSetRect(page_dict, "MediaBox", make_real_box(0, 0, info->page_width,
-			    				     info->page_height));
-    pdfioDictSetRect(page_dict, "CropBox", make_real_box(0, 0, info->page_width,
-			    				     info->page_height));
+    pdfio_rect_t box = make_real_box(0, 0, info->page_width, info->page_height);
+    pdfioDictSetRect(page_dict, "MediaBox", &box);
+    pdfioDictSetRect(page_dict, "CropBox", &box);
   }
   else if(info->outformat == CF_FILTER_OUT_FORMAT_PCLM)
   {
     pdfio_dict_t *content_dict = pdfioDictCreate(info->pdf);
     pdfioDictSetObj(page_dict, "Contents", pdfioFileCreateObj(info->pdf, content_dict));
-    pdfioDictSetRect(page_dict, "MediaBox", make_integer_box(0, 0, info->page_width + 0.5,
-			    				     info->page_height + 0.5));
-    pdfioDictSetRect(page_dict, "CropBox", make_integer_box(0, 0, info->page_width + 0.5,
-			    				     info->page_height + 0.5));
+    pdfio_rect_t box = make_integer_box(0, 0, info->page_width + 0.5,
+                                      info->page_height + 0.5);
+    pdfioDictSetRect(page_dict, "MediaBox", &box);
+    pdfioDictSetRect(page_dict, "CropBox", &box);
   }
   
   info->page_dict = page_dict;

@@ -67,7 +67,7 @@
 
 #define MAX_BYTES_PER_PIXEL 32
 
-typedef struct cms_profile_s      // for color management
+typedef struct cms_profile_s      // for color management @private@
 {
   // for color profiles
   cmsHPROFILE colorProfile;         // ICC profile
@@ -79,7 +79,7 @@ typedef struct cms_profile_s      // for color management
   cf_cm_calibration_t cm_calibrate;   // Status of CUPS color management
 } cms_profile_t;
 
-typedef struct pwgtoraster_doc_s      // Document information
+typedef struct pwgtoraster_doc_s      // Document information @private@
 {
   cf_filter_data_t *data;             // Filter data
   bool page_size_requested;           // Flag indicating if page size is requested
@@ -107,7 +107,7 @@ typedef unsigned char *(*convert_cspace_func)(unsigned char *src,
 					      unsigned char *pixelBuf,
 					      unsigned int x,
 					      unsigned int y,
-					      pwgtoraster_doc_t* doc);
+					      pwgtoraster_doc_t* doc);	// @private@
 typedef unsigned char *(*convert_line_func)(unsigned char *src,
 					    unsigned char *dst, 
 					    unsigned int row, 
@@ -115,9 +115,9 @@ typedef unsigned char *(*convert_line_func)(unsigned char *src,
 					    unsigned int pixels, 
 					    unsigned int size, 
 					    pwgtoraster_doc_t* doc,
-					    convert_cspace_func convertCSpace);
+					    convert_cspace_func convertCSpace);	// @private@
 
-typedef struct conversion_function_s        // Conversion function information
+typedef struct conversion_function_s        // Conversion function information @private@
 {
   convert_cspace_func convertCSpace; // Function for conversion of colorspaces
   convert_line_func convertLineOdd;  // Function to modify raster data of a line
@@ -609,7 +609,7 @@ line_swap_bit(unsigned char *src,
 }
 
 
-typedef struct func_table_s     // Conversion function table for special cases
+typedef struct func_table_s     // Conversion function table for special cases @private@
 {
   enum cups_cspace_e cspace;      // CUPS colorspace
   unsigned int bitsPerPixel;      // Bits per pixel
@@ -1477,11 +1477,38 @@ out_page(pwgtoraster_doc_t *doc,
 	(unsigned int)(doc->outheader.cupsImagingBBox[i] + 0.5);
   }
 
-  doc->bytesPerLine = doc->outheader.cupsBytesPerLine =
-    (doc->outheader.cupsBitsPerPixel *
-     doc->outheader.cupsWidth + 7) / 8;
-  if (doc->outheader.cupsColorOrder == CUPS_ORDER_BANDED)
-    doc->outheader.cupsBytesPerLine *= doc->outheader.cupsNumColors;
+  {
+    // doc->outheader.cupsBitsPerPixel and doc->outheader.cupsWidth are both
+    // unsigned (32-bit); cupsWidth is derived from the paper dimensions
+    // (job/driver-settable, see paperdimensions[] above) combined with the
+    // output HWResolution, and neither is capped to anything sane before
+    // reaching here. A large custom page size together with a reasonably
+    // high resolution can push cupsWidth into the tens of millions, and its
+    // product with cupsBitsPerPixel can then wrap around in 32-bit unsigned
+    // arithmetic before the +7/8 rounds it down to bytes. That would hand
+    // the per-pixel write loop in convert_line_chunked()/convert_line_plane()
+    // (via cfWritePixel()) a lineBuf allocated from this wrapped,
+    // far-too-small cupsBytesPerLine while they still write one pixel per
+    // cupsWidth column. Compute the row size in a wider type and reject the
+    // page instead of silently wrapping.
+    size_t bytes_per_line = ((size_t)doc->outheader.cupsBitsPerPixel *
+                              (size_t)doc->outheader.cupsWidth + 7) / 8;
+
+    if (doc->outheader.cupsColorOrder == CUPS_ORDER_BANDED)
+      bytes_per_line *= doc->outheader.cupsNumColors;
+
+    if (bytes_per_line > UINT_MAX)
+    {
+      if (log) log(ld, CF_LOGLEVEL_ERROR,
+		   "cfFilterPWGToRaster: Page %d: Unsupported output "
+		   "dimensions (row would need %zu bytes).",
+		   pageNo, bytes_per_line);
+      return (false);
+    }
+
+    doc->bytesPerLine = doc->outheader.cupsBytesPerLine =
+      (unsigned int)bytes_per_line;
+  }
 
   if (!cupsRasterWriteHeader(outras, &(doc->outheader)))
   {
@@ -1745,7 +1772,16 @@ out_page(pwgtoraster_doc_t *doc,
 
   // Conversion line buffer (if needed by the conversion function
   if (doc->allocLineBuf)
+  {
     lineBuf = (unsigned char *)calloc(doc->bytesPerLine, sizeof(unsigned char));
+    if (!lineBuf)
+    {
+      if (log) log(ld, CF_LOGLEVEL_ERROR,
+		   "cfFilterPWGToRaster: Unable to allocate conversion line buffer.");
+      ret = false;
+      goto out;
+    }
+  }
 
   // Switch conversion functions for even and odd pages
   if ((pageNo & 1) == 0)
@@ -2146,6 +2182,14 @@ out_page(pwgtoraster_doc_t *doc,
 	      // pixels
 	      unsigned char *buf =
 		(unsigned char *)calloc(inlinesize, sizeof(unsigned char));
+	      if (!buf)
+	      {
+		if (log) log(ld, CF_LOGLEVEL_ERROR,
+			     "cfFilterPWGToRaster: Unable to allocate overspray "
+			     "stretch buffer.");
+		ret = false;
+		goto out;
+	      }
 	      unsigned char *src = line + inlineoffset,
 		            *dst = buf;
 	      if (input_color_mode == 0)
@@ -2246,6 +2290,14 @@ out_page(pwgtoraster_doc_t *doc,
 	{
 	  preBuf1 = (unsigned char *)calloc(doc->outheader.cupsWidth,
 					    sizeof(unsigned char));
+	  if (!preBuf1)
+	  {
+	    if (log) log(ld, CF_LOGLEVEL_ERROR,
+			 "cfFilterPWGToRaster: Unable to allocate pre-conversion "
+			 "buffer.");
+	    ret = false;
+	    goto out;
+	  }
 	  cfImageRGBToWhite(bp, preBuf1, doc->outheader.cupsWidth);
 	  bp = preBuf1;
 	}
@@ -2253,6 +2305,14 @@ out_page(pwgtoraster_doc_t *doc,
 	{
 	  preBuf1 = (unsigned char *)calloc(doc->outheader.cupsWidth,
 					    sizeof(unsigned char));
+	  if (!preBuf1)
+	  {
+	    if (log) log(ld, CF_LOGLEVEL_ERROR,
+			 "cfFilterPWGToRaster: Unable to allocate pre-conversion "
+			 "buffer.");
+	    ret = false;
+	    goto out;
+	  }
 	  cfOneBitToGrayLine(bp, preBuf1, doc->outheader.cupsWidth);
 	  bp = preBuf1;
 	}
@@ -2261,6 +2321,15 @@ out_page(pwgtoraster_doc_t *doc,
 	{
 	  preBuf2 = (unsigned char *)calloc(doc->outheader.cupsWidth * 3,
 					    sizeof(unsigned char));
+	  if (!preBuf2)
+	  {
+	    if (log) log(ld, CF_LOGLEVEL_ERROR,
+			 "cfFilterPWGToRaster: Unable to allocate pre-conversion "
+			 "buffer.");
+	    free(preBuf1);
+	    ret = false;
+	    goto out;
+	  }
 	  cfImageWhiteToRGB(bp, preBuf2, doc->outheader.cupsWidth);
 	  bp = preBuf2;
 	}
@@ -2268,6 +2337,15 @@ out_page(pwgtoraster_doc_t *doc,
 	{
 	  preBuf2 = (unsigned char *)calloc((doc->outheader.cupsWidth + 7) / 8,
 					    sizeof(unsigned char));
+	  if (!preBuf2)
+	  {
+	    if (log) log(ld, CF_LOGLEVEL_ERROR,
+			 "cfFilterPWGToRaster: Unable to allocate pre-conversion "
+			 "buffer.");
+	    free(preBuf1);
+	    ret = false;
+	    goto out;
+	  }
 	  cfOneBitLine(bp, preBuf2, doc->outheader.cupsWidth,
 		     y - doc->bitmapoffset[1], doc->bi_level);
 	  bp = preBuf2;

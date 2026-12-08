@@ -10,6 +10,7 @@
 // Contents:
 //
 //   _cfImageReadTIFF() - Read a TIFF image file.
+//   tiff_get_sample()  - Get a packed sample from a scanline.
 //
 
 //
@@ -22,6 +23,14 @@
 #  include <tiff.h>	// TIFF image definitions
 #  include <tiffio.h>
 #  include <unistd.h>
+
+
+//
+// Local functions...
+//
+
+static int	tiff_get_sample(const cf_ib_t *scanline, size_t sample,
+				int bits);
 
 
 //
@@ -64,12 +73,14 @@ _cfImageReadTIFF(
 		xcount, ycount,		// X & Y counters
 		pstep,			// Pixel step (= bpp or -2 * bpp)
 		scanwidth,		// Width of scanline
-		r, g, b, k,		// Red, green, blue, and black values
+		r, g, b, k, a,		// Red, green, blue, black, and alpha values
+		maxval,			// Largest packed sample value
 		alpha;			// Image includes alpha?
-  cf_ib_t	*in,			// Input buffer
-		*out,			// Output buffer
+  size_t	sample;			// Index of packed sample in scanline
+  cf_ib_t	*in = NULL,		// Input buffer
+		*out = NULL,		// Output buffer
 		*p,			// Pointer into buffer
-		*scanline,		// Scanline buffer
+		*scanline = NULL,	// Scanline buffer
 		*scanptr,		// Pointer into scanline buffer
 		bit,			// Current bit
 		pixel,			// Current pixel
@@ -343,11 +354,25 @@ _cfImageReadTIFF(
   }
 
   //
-  // Allocate a scanline buffer...
+  // Allocate a scanline buffer...  Every scanline is read into it, never
+  // into the input buffer, and holds the packed samples of one row...
   //
 
   scanwidth = TIFFScanlineSize(tif);
-  scanline  = _TIFFmalloc(scanwidth);
+  if (scanwidth <= 0 ||
+      (size_t)scanwidth < ((size_t)width * samples * bits + 7) / 8)
+  {
+    DEBUG_puts("DEBUG: Bad TIFF scanline size!\n");
+    goto fail;
+  }
+
+  if ((scanline = _TIFFmalloc(scanwidth)) == NULL)
+  {
+    DEBUG_puts("DEBUG: No enough memory for scanline buffer.\n");
+    goto fail;
+  }
+
+  memset(scanline, 0, scanwidth);
 
   //
   // Allocate input and output buffers...
@@ -367,17 +392,12 @@ _cfImageReadTIFF(
     if ((in  = (cf_ib_t*)calloc(img->xsize * 3 + 3, sizeof(cf_ib_t))) == NULL)
     {
       DEBUG_puts("DEBUG: No enough memory.\n");
-      TIFFClose(tif);
-      fclose(fp);
-      return (-1);
+      goto fail;
     }
     if ((out = (cf_ib_t*)calloc(img->xsize * bpp, sizeof(cf_ib_t))) == NULL)
     {
       DEBUG_puts("DEBUG: No enough memory.\n");
-      free(in);
-      TIFFClose(tif);
-      fclose(fp);
-      return (-1);
+      goto fail;
     }
   }
   else
@@ -390,17 +410,12 @@ _cfImageReadTIFF(
     if ((in  = (cf_ib_t*)calloc(img->ysize * 3 + 3, sizeof(cf_ib_t))) == NULL)
     {
       DEBUG_puts("DEBUG: No enough memory.\n");
-      TIFFClose(tif);
-      fclose(fp);
-      return (-1);
+      goto fail;
     }
     if ((out = (cf_ib_t*)calloc(img->ysize * bpp, sizeof(cf_ib_t))) == NULL)
     {
       DEBUG_puts("DEBUG: No enough memory.\n");
-      free(in);
-      TIFFClose(tif);
-      fclose(fp);
-      return (-1);
+      goto fail;
     }
   }
 
@@ -440,7 +455,8 @@ _cfImageReadTIFF(
           {
             if (bits == 1)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (xcount = img->xsize, scanptr = scanline, p = in + xstart, bit = 128;
                    xcount > 0;
                    xcount --, p += pstep)
@@ -461,7 +477,8 @@ _cfImageReadTIFF(
             }
             else if (bits == 2)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (xcount = img->xsize, scanptr = scanline, p = in + xstart, bit = 0xc0;
                    xcount > 0;
                    xcount --, p += pstep)
@@ -482,7 +499,8 @@ _cfImageReadTIFF(
             }
             else if (bits == 4)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (xcount = img->xsize, scanptr = scanline, p = in + xstart, bit = 0xf0;
                    xcount > 0;
                    xcount --, p += pstep)
@@ -500,9 +518,10 @@ _cfImageReadTIFF(
         	}
               }
             }
-            else if (xdir < 0 || zero || alpha)
+            else
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
 
               if (alpha)
 	      {
@@ -529,20 +548,18 @@ _cfImageReadTIFF(
         	{
                   for (xcount = img->xsize, p = in + xstart, scanptr = scanline;
                        xcount > 0;
-                       xcount --, p += pstep, scanptr ++)
+                       xcount --, p += pstep, scanptr += samples)
                     *p = 255 - *scanptr;
         	}
         	else
         	{
                   for (xcount = img->xsize, p = in + xstart, scanptr = scanline;
                        xcount > 0;
-                       xcount --, p += pstep, scanptr ++)
+                       xcount --, p += pstep, scanptr += samples)
                     *p = *scanptr;
         	}
               }
             }
-            else
-              TIFFReadScanline(tif, in, row, 0);
 
             if (img->colorspace == CF_IMAGE_WHITE)
 	    {
@@ -591,7 +608,8 @@ _cfImageReadTIFF(
           {
             if (bits == 1)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (ycount = img->ysize, scanptr = scanline, p = in + ystart, bit = 128;
                    ycount > 0;
                    ycount --, p += ydir)
@@ -612,7 +630,8 @@ _cfImageReadTIFF(
             }
             else if (bits == 2)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (ycount = img->ysize, scanptr = scanline, p = in + ystart, bit = 0xc0;
                    ycount > 0;
                    ycount --, p += ydir)
@@ -634,7 +653,8 @@ _cfImageReadTIFF(
             }
             else if (bits == 4)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (ycount = img->ysize, scanptr = scanline, p = in + ystart, bit = 0xf0;
                    ycount > 0;
                    ycount --, p += ydir)
@@ -652,9 +672,10 @@ _cfImageReadTIFF(
         	}
               }
             }
-            else if (ydir < 0 || zero || alpha)
+            else
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
 
               if (alpha)
 	      {
@@ -681,20 +702,18 @@ _cfImageReadTIFF(
         	{
                   for (ycount = img->ysize, p = in + ystart, scanptr = scanline;
                        ycount > 0;
-                       ycount --, p += ydir, scanptr ++)
+                       ycount --, p += ydir, scanptr += samples)
                     *p = 255 - *scanptr;
         	}
         	else
         	{
                   for (ycount = img->ysize, p = in + ystart, scanptr = scanline;
                        ycount > 0;
-                       ycount --, p += ydir, scanptr ++)
+                       ycount --, p += ydir, scanptr += samples)
                     *p = *scanptr;
         	}
 	      }
             }
-            else
-              TIFFReadScanline(tif, in, row, 0);
 
             if (img->colorspace == CF_IMAGE_WHITE)
 	    {
@@ -736,14 +755,8 @@ _cfImageReadTIFF(
     case PHOTOMETRIC_PALETTE :
 	if (!TIFFGetField(tif, TIFFTAG_COLORMAP, &redcmap, &greencmap, &bluecmap))
 	{
-	  _TIFFfree(scanline);
-	  free(in);
-	  free(out);
-
-	  TIFFClose(tif);
 	  DEBUG_puts("DEBUG: No colormap tag in the file!\n");
-	  fclose(fp);
-	  return (-1);
+	  goto fail;
 	}
 
         num_colors = 1 << bits;
@@ -767,7 +780,8 @@ _cfImageReadTIFF(
           {
             if (bits == 1)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (xcount = img->xsize, scanptr = scanline,
 	               p = in + xstart * 3, bit = 128;
                    xcount > 0;
@@ -797,7 +811,8 @@ _cfImageReadTIFF(
             }
             else if (bits == 2)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (xcount = img->xsize, scanptr = scanline,
 	               p = in + xstart * 3, bit = 0xc0;
                    xcount > 0;
@@ -822,7 +837,8 @@ _cfImageReadTIFF(
             }
             else if (bits == 4)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (xcount = img->xsize, scanptr = scanline,
 	               p = in + 3 * xstart, bit = 0xf0;
                    xcount > 0;
@@ -848,7 +864,8 @@ _cfImageReadTIFF(
             }
             else
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
 
               for (xcount = img->xsize, p = in + 3 * xstart, scanptr = scanline;
                    xcount > 0;
@@ -900,7 +917,8 @@ _cfImageReadTIFF(
           {
             if (bits == 1)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (ycount = img->ysize, scanptr = scanline,
 	               p = in + 3 * ystart, bit = 128;
                    ycount > 0;
@@ -930,7 +948,8 @@ _cfImageReadTIFF(
             }
             else if (bits == 2)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (ycount = img->ysize, scanptr = scanline,
 	               p = in + 3 * ystart, bit = 0xc0;
                    ycount > 0;
@@ -955,7 +974,8 @@ _cfImageReadTIFF(
             }
             else if (bits == 4)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (ycount = img->ysize, scanptr = scanline,
 	               p = in + 3 * ystart, bit = 0xf0;
                    ycount > 0;
@@ -981,7 +1001,8 @@ _cfImageReadTIFF(
             }
             else
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
 
               for (ycount = img->ysize, p = in + 3 * ystart, scanptr = scanline;
                    ycount > 0;
@@ -1036,7 +1057,8 @@ _cfImageReadTIFF(
           {
             if (bits == 1)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (xcount = img->xsize, scanptr = scanline, p = in + xstart * 3, bit = 0xf0;
                    xcount > 0;
                    xcount --, p += pstep)
@@ -1065,48 +1087,43 @@ _cfImageReadTIFF(
         	}
               }
             }
-            else if (bits == 2)
+            else if (bits == 2 || bits == 4)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
-              for (xcount = img->xsize, scanptr = scanline, p = in + xstart * 3;
-                   xcount > 0;
-                   xcount --, p += pstep, scanptr ++)
-              {
-                pixel = *scanptr >> 2;
-                p[0] = 255 * (pixel & 3) / 3;
-                pixel >>= 2;
-                p[1] = 255 * (pixel & 3) / 3;
-                pixel >>= 2;
-                p[2] = 255 * (pixel & 3) / 3;
-              }
-            }
-            else if (bits == 4)
-            {
-              TIFFReadScanline(tif, scanline, row, 0);
-              for (xcount = img->xsize, scanptr = scanline, p = in + xstart * 3;
-                   xcount > 0;
-                   xcount -= 2, p += 2 * pstep, scanptr += 3)
-              {
-                pixel = scanptr[0];
-                p[1] = 255 * (pixel & 15) / 15;
-                pixel >>= 4;
-                p[0] = 255 * (pixel & 15) / 15;
-                pixel = scanptr[1];
-                p[2] = 255 * ((pixel >> 4) & 15) / 15;
+	      //
+	      // 3 samples per pixel, or 4 with alpha, packed without regard
+	      // to byte boundaries...
+	      //
 
-                if (xcount > 1)
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
+
+              maxval = (1 << bits) - 1;
+
+              for (xcount = img->xsize, sample = 0, p = in + xstart * 3;
+                   xcount > 0;
+                   xcount --, p += pstep, sample += samples)
+              {
+                r = 255 * tiff_get_sample(scanline, sample, bits) / maxval;
+                g = 255 * tiff_get_sample(scanline, sample + 1, bits) / maxval;
+                b = 255 * tiff_get_sample(scanline, sample + 2, bits) / maxval;
+
+                if (alpha)
                 {
-                  p[pstep + 0] = 255 * (pixel & 15) / 15;
-                  pixel = scanptr[2];
-                  p[pstep + 2] = 255 * (pixel & 15) / 15;
-                  pixel >>= 4;
-                  p[pstep + 1] = 255 * (pixel & 15) / 15;
+                  a = 255 * tiff_get_sample(scanline, sample + 3, bits) / maxval;
+                  r = (r * a + 255 * (255 - a)) / 255;
+                  g = (g * a + 255 * (255 - a)) / 255;
+                  b = (b * a + 255 * (255 - a)) / 255;
                 }
+
+                p[0] = r;
+                p[1] = g;
+                p[2] = b;
               }
             }
-            else if (xdir < 0 || alpha)
+            else
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
 
               if (alpha)
 	      {
@@ -1131,8 +1148,6 @@ _cfImageReadTIFF(
         	}
 	      }
             }
-            else
-              TIFFReadScanline(tif, in, row, 0);
 
             if ((saturation != 100 || hue != 0) && bpp > 1)
               cfImageRGBAdjust(in, img->xsize, saturation, hue);
@@ -1177,7 +1192,8 @@ _cfImageReadTIFF(
           {
             if (bits == 1)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
               for (ycount = img->ysize, scanptr = scanline, p = in + ystart * 3, bit = 0xf0;
                    ycount > 0;
                    ycount --, p += pstep)
@@ -1206,48 +1222,43 @@ _cfImageReadTIFF(
         	}
               }
             }
-            else if (bits == 2)
+            else if (bits == 2 || bits == 4)
             {
-              TIFFReadScanline(tif, scanline, row, 0);
-              for (ycount = img->ysize, scanptr = scanline, p = in + ystart * 3;
-                   ycount > 0;
-                   ycount --, p += pstep, scanptr ++)
-              {
-                pixel = *scanptr >> 2;
-                p[0] = 255 * (pixel & 3) / 3;
-                pixel >>= 2;
-                p[1] = 255 * (pixel & 3) / 3;
-                pixel >>= 2;
-                p[2] = 255 * (pixel & 3) / 3;
-              }
-            }
-            else if (bits == 4)
-            {
-              TIFFReadScanline(tif, scanline, row, 0);
-              for (ycount = img->ysize, scanptr = scanline, p = in + ystart * 3;
-                   ycount > 0;
-                   ycount -= 2, p += 2 * pstep, scanptr += 3)
-              {
-                pixel = scanptr[0];
-                p[1] = 255 * (pixel & 15) / 15;
-                pixel >>= 4;
-                p[0] = 255 * (pixel & 15) / 15;
-                pixel = scanptr[1];
-                p[2] = 255 * ((pixel >> 4) & 15) / 15;
+	      //
+	      // 3 samples per pixel, or 4 with alpha, packed without regard
+	      // to byte boundaries...
+	      //
 
-                if (ycount > 1)
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
+
+              maxval = (1 << bits) - 1;
+
+              for (ycount = img->ysize, sample = 0, p = in + ystart * 3;
+                   ycount > 0;
+                   ycount --, p += pstep, sample += samples)
+              {
+                r = 255 * tiff_get_sample(scanline, sample, bits) / maxval;
+                g = 255 * tiff_get_sample(scanline, sample + 1, bits) / maxval;
+                b = 255 * tiff_get_sample(scanline, sample + 2, bits) / maxval;
+
+                if (alpha)
                 {
-                  p[pstep + 0] = 255 * (pixel & 15) / 15;
-                  pixel = scanptr[2];
-                  p[pstep + 2] = 255 * (pixel & 15) / 15;
-                  pixel >>= 4;
-                  p[pstep + 1] = 255 * (pixel & 15) / 15;
+                  a = 255 * tiff_get_sample(scanline, sample + 3, bits) / maxval;
+                  r = (r * a + 255 * (255 - a)) / 255;
+                  g = (g * a + 255 * (255 - a)) / 255;
+                  b = (b * a + 255 * (255 - a)) / 255;
                 }
+
+                p[0] = r;
+                p[1] = g;
+                p[2] = b;
               }
             }
-            else if (ydir < 0 || alpha)
+            else
             {
-              TIFFReadScanline(tif, scanline, row, 0);
+              if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+                goto fail;
 
               if (alpha)
 	      {
@@ -1272,8 +1283,6 @@ _cfImageReadTIFF(
         	}
 	      }
             }
-            else
-              TIFFReadScanline(tif, in, row, 0);
 
             if ((saturation != 100 || hue != 0) && bpp > 1)
               cfImageRGBAdjust(in, img->ysize, saturation, hue);
@@ -1336,7 +1345,8 @@ _cfImageReadTIFF(
             {
               if (bits == 1)
               {
-        	TIFFReadScanline(tif, scanline, row, 0);
+        	if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+        	  goto fail;
         	for (xcount = img->xsize, scanptr = scanline, p = in + xstart * 3, bit = 0xf0;
                      xcount > 0;
                      xcount --, p += pstep)
@@ -1376,7 +1386,8 @@ _cfImageReadTIFF(
               }
               else if (bits == 2)
               {
-        	TIFFReadScanline(tif, scanline, row, 0);
+        	if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+        	  goto fail;
         	for (xcount = img->xsize, scanptr = scanline, p = in + xstart * 3;
                      xcount > 0;
                      xcount --, p += pstep, scanptr ++)
@@ -1422,7 +1433,8 @@ _cfImageReadTIFF(
               }
               else if (bits == 4)
               {
-        	TIFFReadScanline(tif, scanline, row, 0);
+        	if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+        	  goto fail;
         	for (xcount = img->xsize, scanptr = scanline, p = in + xstart * 3;
                      xcount > 0;
                      xcount --, p += pstep, scanptr += 2)
@@ -1468,12 +1480,14 @@ _cfImageReadTIFF(
               }
               else if (img->colorspace == CF_IMAGE_CMYK)
 	      {
-	        TIFFReadScanline(tif, scanline, row, 0);
+	        if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+	          goto fail;
 		_cfImagePutRow(img, 0, y, img->xsize, scanline);
 	      }
 	      else
               {
-        	TIFFReadScanline(tif, scanline, row, 0);
+        	if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+        	  goto fail;
 
         	for (xcount = img->xsize, p = in + xstart * 3, scanptr = scanline;
                      xcount > 0;
@@ -1558,7 +1572,8 @@ _cfImageReadTIFF(
             {
               if (bits == 1)
               {
-        	TIFFReadScanline(tif, scanline, row, 0);
+        	if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+        	  goto fail;
         	for (ycount = img->ysize, scanptr = scanline, p = in + xstart * 3, bit = 0xf0;
                      ycount > 0;
                      ycount --, p += pstep)
@@ -1598,7 +1613,8 @@ _cfImageReadTIFF(
               }
               else if (bits == 2)
               {
-        	TIFFReadScanline(tif, scanline, row, 0);
+        	if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+        	  goto fail;
         	for (ycount = img->ysize, scanptr = scanline, p = in + xstart * 3;
                      ycount > 0;
                      ycount --, p += pstep, scanptr ++)
@@ -1644,7 +1660,8 @@ _cfImageReadTIFF(
               }
               else if (bits == 4)
               {
-        	TIFFReadScanline(tif, scanline, row, 0);
+        	if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+        	  goto fail;
         	for (ycount = img->ysize, scanptr = scanline, p = in + xstart * 3;
                      ycount > 0;
                      ycount --, p += pstep, scanptr += 2)
@@ -1690,12 +1707,14 @@ _cfImageReadTIFF(
               }
               else if (img->colorspace == CF_IMAGE_CMYK)
 	      {
-	        TIFFReadScanline(tif, scanline, row, 0);
+	        if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+	          goto fail;
 		_cfImagePutCol(img, x, 0, img->ysize, scanline);
 	      }
               else
               {
-        	TIFFReadScanline(tif, scanline, row, 0);
+        	if (TIFFReadScanline(tif, scanline, row, 0) <= 0)
+        	  goto fail;
 
         	for (ycount = img->ysize, p = in + xstart * 3, scanptr = scanline;
                      ycount > 0;
@@ -1773,13 +1792,8 @@ _cfImageReadTIFF(
 	}
 
     default :
-	_TIFFfree(scanline);
-	free(in);
-	free(out);
-
-	TIFFClose(tif);
 	DEBUG_puts("DEBUG: Unknown TIFF photometric value!\n");
-	return (-1);
+	goto fail;
   }
 
   //
@@ -1792,5 +1806,34 @@ _cfImageReadTIFF(
 
   TIFFClose(tif);
   return (0);
+
+fail:
+  _TIFFfree(scanline);
+  free(in);
+  free(out);
+
+  TIFFClose(tif);
+  fclose(fp);
+  return (-1);
+}
+
+
+//
+// 'tiff_get_sample()' - Get a packed sample from a scanline.
+//
+// Samples of 1, 2, or 4 bits are packed from the most significant bit on and
+// never span two bytes.
+//
+
+static int				// O - Sample value
+tiff_get_sample(
+    const cf_ib_t *scanline,		// I - Scanline buffer
+    size_t        sample,		// I - Index of sample in scanline
+    int           bits)			// I - Bits per sample (1, 2, or 4)
+{
+  size_t	pos = sample * bits;	// Bit position of sample
+
+
+  return ((scanline[pos / 8] >> (8 - bits - pos % 8)) & ((1 << bits) - 1));
 }
 #endif // HAVE_LIBTIFF

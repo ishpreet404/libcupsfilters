@@ -30,11 +30,14 @@
 #include <cupsfilters/libcups2-private.h>
 #include <cups/pwg.h>
 #include <stdbool.h>
+#include <limits.h>
 
 //
 // Local functions
 //
 
+static int raster_black_depth(const char *available, int high_depth,
+			      int *num_depths);
 static int raster_base_header(cups_page_header_t *h, cf_filter_data_t *data,
 			      int pwg_raster);
 
@@ -197,6 +200,7 @@ cfRasterPrepareHeader(cups_page_header_t *h,   // I  - Raster header
   int hi_depth;
   char valuebuffer[2048];
   int res = 1;
+  int from_color_model = 0;
   int xres = -1; int yres = -1;
   float margins[4];
   float dimensions[2];
@@ -404,13 +408,20 @@ cfRasterPrepareHeader(cups_page_header_t *h,   // I  - Raster header
   {
     ippAttributeString(attr, valuebuffer, sizeof(valuebuffer));
     cspaces_available = valuebuffer;
+    // A ColorModel option chosen for the job goes before the printer's
+    // default print-color-mode, otherwise for example FastGray (bi-level)
+    // gets replaced by the printer's default monochrome
     if ((color_mode = cupsGetOption("print-color-mode", num_options,
 				    options)) == NULL)
-      color_mode = cfIPPAttrEnumValForPrinter(printer_attrs, job_attrs,
-					      "print-color-mode");
-    if (!color_mode)
+    {
       if ((color_mode = cupsGetOption("ColorModel", num_options,
-				    options)) == NULL)
+				      options)) != NULL)
+	from_color_model = 1;
+      else
+	color_mode = cfIPPAttrEnumValForPrinter(printer_attrs, job_attrs,
+						"print-color-mode");
+    }
+    if (!color_mode)
       color_mode = cfIPPAttrEnumValForPrinter(printer_attrs, job_attrs,
 					      "output-mode");
     if (!color_mode)
@@ -443,8 +454,32 @@ cfRasterPrepareHeader(cups_page_header_t *h,   // I  - Raster header
       log(ld, CF_LOGLEVEL_DEBUG,
 	  "Determining best color space/depth ...");
     }
+    cups_cspace_t cspace_requested = *cspace;
+    int hi_depth_requested = hi_depth;
     res = cfRasterSetColorSpace(h, cspaces_available, color_mode,
 				cspace, &hi_depth);
+    if (res < 0 && from_color_model)
+    {
+      // The printer cannot do the ColorModel chosen for the job (for
+      // example RGB or DeviceGray on a printer which only has sgray_8),
+      // so use the printer's default color mode instead of failing
+      if ((color_mode = cfIPPAttrEnumValForPrinter(printer_attrs, job_attrs,
+						   "print-color-mode")) ==
+	  NULL)
+	color_mode = cfIPPAttrEnumValForPrinter(printer_attrs, job_attrs,
+						"output-mode");
+      if (color_mode)
+      {
+	if (log)
+	  log(ld, CF_LOGLEVEL_DEBUG,
+	      "ColorModel not available on the printer, using color mode: %s",
+	      color_mode);
+	*cspace = cspace_requested;
+	hi_depth = hi_depth_requested;
+	res = cfRasterSetColorSpace(h, cspaces_available, color_mode,
+				    cspace, &hi_depth);
+      }
+    }
   }
   else if (pclm)
   {
@@ -480,6 +515,7 @@ cfRasterPrepareHeader(cups_page_header_t *h,   // I  - Raster header
 	      "Requested color space #%d not a valid PWG/Apple Raster color space!",
 	      *cspace);
       }
+      cupsFreeOptions(num_options, options);
       return (-1);
     }
     else
@@ -547,9 +583,39 @@ cfRasterPrepareHeader(cups_page_header_t *h,   // I  - Raster header
       h->cupsImagingBBox[i] = 0.0;
       h->ImagingBoundingBox[i] = 0;
     }
-  h->cupsBytesPerLine = (h->cupsBitsPerPixel * h->cupsWidth + 7) / 8;
-  if (h->cupsColorOrder == CUPS_ORDER_BANDED)
-    h->cupsBytesPerLine *= h->cupsNumColors;
+  {
+    // h->cupsBitsPerPixel and h->cupsWidth are both unsigned 32-bit
+    // fields. cupsWidth was just derived above from the job's page
+    // dimensions/margins combined with HWResolution, neither of which is
+    // capped to anything sane before reaching here, so a large custom
+    // page size together with a reasonably high resolution can push
+    // cupsWidth into the tens of millions. Its product with
+    // cupsBitsPerPixel can then wrap around in 32-bit unsigned arithmetic
+    // before the +7/8 rounds it down to bytes, hand this far-too-small
+    // cupsBytesPerLine to every caller's row buffer allocation while the
+    // actual per-pixel write loops still walk the real, unwrapped
+    // cupsWidth. Compute the row size in a wider type and reject the
+    // page instead of silently wrapping, the same fix already applied to
+    // this identical formula in imagetoraster.c/pdftoraster.c/
+    // pwgtoraster.c.
+    size_t bytes_per_line = ((size_t)h->cupsBitsPerPixel *
+                              (size_t)h->cupsWidth + 7) / 8;
+
+    if (h->cupsColorOrder == CUPS_ORDER_BANDED)
+      bytes_per_line *= h->cupsNumColors;
+
+    if (bytes_per_line > UINT_MAX)
+    {
+      if (log) log(ld, CF_LOGLEVEL_ERROR,
+		   "cfRasterPrepareHeader: Unsupported output dimensions "
+		   "(row would need %zu bytes).",
+		   bytes_per_line);
+      cupsFreeOptions(num_options, options);
+      return (-1);
+    }
+
+    h->cupsBytesPerLine = (unsigned int)bytes_per_line;
+  }
 
   // Mark header as PWG Raster if it is not CUPS Raster
   if (!cupsrasterheader)
@@ -558,6 +624,52 @@ cfRasterPrepareHeader(cups_page_header_t *h,   // I  - Raster header
   cupsFreeOptions(num_options, options);
 
   return (0);
+}
+
+
+//
+// 'raster_black_depth()' - Find the color depth to use with the black_N
+//                          types of pwg-raster-document-type-supported.
+//                          black_1 is bi-level, so it is only taken if
+//                          there is no other depth.
+//
+
+static int				// O - Bits per color, 0 if no black_N
+raster_black_depth(
+    const char *available,		// I - Available raster types
+    int        high_depth,		// I - Prefer the highest depth?
+    int        *num_depths)		// O - Number of depths other than 1
+{
+  const char	*p;			// Pointer into list
+  int		depth,			// Depth of current entry
+		lowest = 0,		// Lowest depth other than 1
+		highest = 0,		// Highest depth
+		bi_level = 0;		// black_1 present?
+
+
+  *num_depths = 0;
+
+  for (p = available; (p = strstr(p, "black_")) != NULL; p += 6)
+  {
+    if (p != available && *(p - 1) != ',')
+      continue;
+
+    if ((depth = atoi(p + 6)) == 1)
+      bi_level = 1;
+    else if (depth > 1)
+    {
+      (*num_depths) ++;
+      if (!lowest || depth < lowest)
+	lowest = depth;
+      if (depth > highest)
+	highest = depth;
+    }
+  }
+
+  if (lowest)
+    return (high_depth ? highest : lowest);
+  else
+    return (bi_level);
 }
 
 
@@ -599,6 +711,7 @@ cfRasterSetColorSpace(cups_page_header_t *h,   // I  - Raster header
 			   // 1: sRGB for color, sGray for mono
 			   // 2: sRGB for mono
   const char *p, *q = NULL;
+  int black_depth, num_black_depths;
 
   // Range-check
   if (!h || !available || !cspace)
@@ -610,15 +723,23 @@ cfRasterSetColorSpace(cups_page_header_t *h,   // I  - Raster header
       *cspace != CUPS_CSPACE_RGB && *cspace != CUPS_CSPACE_CMYK)
     return (-1);
 
+  // Depth for the black_N types, if the printer has any
+  black_depth = raster_black_depth(available, high_depth && *high_depth,
+				   &num_black_depths);
+
   // True Bi-Level only available in PWG Raster.
   // List of properties in pwg-raster-document-type-supported IPP attribute
   // is lower-case-only whereas urf-supported for Apple Raster is upper-case-
   // only
+  // FastGray and ProcessFastGray are the ColorModel choices which the PPD
+  // generator creates for bi-level and process-bi-level
   if (islower(available[0]) &&
       (p = strstr(available, "black_1")) != NULL &&
       !isdigit(*(p + 7)) &&
       (!strcmp(color_mode, "bi-level") ||
-       !strcmp(color_mode, "process-bi-level")))
+       !strcmp(color_mode, "process-bi-level") ||
+       !strcmp(color_mode, "FastGray") ||
+       !strcmp(color_mode, "ProcessFastGray")))
   {
     // Set parameters for bi-level, there is only one color space and color
     // depth
@@ -627,6 +748,22 @@ cfRasterSetColorSpace(cups_page_header_t *h,   // I  - Raster header
     num_colors = 1;
     // No high color depth in bi-level
     if (high_depth)
+      *high_depth = 0;
+  }
+  else if (islower(available[0]) &&
+	   !strstr(available, "sgray_") &&
+	   !strstr(available, "rgb_") && !strstr(available, "cmyk_") &&
+	   black_depth > 0)
+  {
+    // The printer only has black_N types (PWG Raster only): no sGray and
+    // no color type which the fallbacks below could use, so they would
+    // find nothing. Use black (DeviceK) in a depth the printer takes.
+    // This is also where bi-level modes end up if there is no black_1.
+    // Printers which also have a color type are left to the fallbacks.
+    *cspace = CUPS_CSPACE_K;
+    best_depth = black_depth;
+    num_colors = 1;
+    if (high_depth && *high_depth && num_black_depths < 2)
       *high_depth = 0;
   }
   else
@@ -801,7 +938,22 @@ cfRasterSetColorSpace(cups_page_header_t *h,   // I  - Raster header
   h->cupsBitsPerPixel = best_depth * num_colors;
   h->cupsColorSpace = *cspace;
   h->cupsNumColors = num_colors;
-  h->cupsBytesPerLine = (h->cupsWidth * h->cupsBitsPerPixel + 7) / 8;
+
+  // Same unguarded cupsWidth * cupsBitsPerPixel overflow as in
+  // cfRasterPrepareHeader() below -- this public entry point computes
+  // cupsBytesPerLine itself and is reachable with whatever cupsWidth the
+  // caller's header already carries, so guard it here too instead of
+  // relying only on the recomputation cfRasterPrepareHeader() does
+  // afterwards.
+  {
+    size_t bytes_per_line = ((size_t)h->cupsWidth *
+                              (size_t)h->cupsBitsPerPixel + 7) / 8;
+
+    if (bytes_per_line > UINT_MAX)
+      return (-1);
+
+    h->cupsBytesPerLine = (unsigned int)bytes_per_line;
+  }
 
   return (0);
 }
@@ -1488,7 +1640,9 @@ raster_base_header(cups_page_header_t *h,  // O - Raster header
       numcolors = 1;
     }
     else if (!strcasecmp(val, "bi-level") ||
-	     !strcasecmp(val, "process-bi-level"))
+	     !strcasecmp(val, "process-bi-level") ||
+	     !strcasecmp(val, "FastGray") ||
+	     !strcasecmp(val, "ProcessFastGray"))
     {
       bitspercolor = 1;
       colorspace = 3;

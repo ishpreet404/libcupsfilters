@@ -38,6 +38,11 @@
 					// Default "media-type" value
 
 
+//
+// 'cupsArrayNew1()' - Create a new array with callback functions.
+//
+// @private@
+//
 
 cups_array_t *                          // O - Array
 cupsArrayNew1(cups_array_cb_t  f,        // I - Comparison callback function or `NULL` for an unsorted array
@@ -58,39 +63,13 @@ cupsArrayNew1(cups_array_cb_t  f,        // I - Comparison callback function or 
   return (cupsArrayNew3(f, d, hf, (int)hsize, cf, ff));
 #  endif
 #else
-  cups_array_t  *a;                     // Array
-
-
-  // Allocate memory for the array...
-  if ((a = calloc(1, sizeof(cups_array_t))) == NULL)
-    return (NULL);
-
-  a->compare   = f;
-  a->data      = d;
-  a->current   = SIZE_MAX;
-  a->insert    = SIZE_MAX;
-  a->num_saved = 0;
-  a->unique    = true;
-
-  if (hsize > 0 && hf)
-  {
-    a->hashfunc  = hf;
-    a->hashsize  = hsize;
-    a->hash      = malloc((size_t)hsize * sizeof(size_t));
-
-    if (!a->hash)
-    {
-      free(a);
-      return (NULL);
-    }
-
-    memset(a->hash, -1, (size_t)hsize * sizeof(size_t));
-  }
-
-  a->copyfunc = cf;
-  a->freefunc = ff;
-  // cppcheck-suppress memleak
-  return (a);
+  // CUPS 2.4 has the same constructor as cupsArrayNew3(), only with its own
+  // callback types.  Don't build the array here: libcups 2.4 has a different
+  // internal layout, so cupsArrayAdd() and friends would not see the copy
+  // and free callbacks set in our cups_array_t.
+  return (cupsArrayNew3((cups_array_func_t)f, d, (cups_ahash_func_t)hf,
+                        (int)hsize, (cups_acopy_func_t)cf,
+                        (cups_afree_func_t)ff));
 #endif // !CUPSFILTERS_PROVIDE_LEGACY_CUPS_API
 }
 
@@ -145,6 +124,8 @@ validate_end(char *s,                   // I - Pointer to start of string
 //
 // 'cupsConcatString()' - Safely concatenate two UTF-8 strings.
 //
+// @private@
+//
 
 size_t					// O - Length of string
 cupsConcatString(char       *dst,	// O - Destination string
@@ -193,6 +174,8 @@ cupsConcatString(char       *dst,	// O - Destination string
 //
 // 'cupsArrayGetElement()' - Get the N-th element in the array.
 //
+// @private@
+//
 void *                                  // O - N-th element or `NULL`
 cupsArrayGetElement(cups_array_t *a,    // I - Array
                     size_t       n)     // I - Index into array, starting at 0
@@ -210,6 +193,8 @@ cupsArrayGetElement(cups_array_t *a,    // I - Array
 //
 // 'cupsArrayGetFirst()' - Get the first element in an array.
 //
+// @private@
+//
 
 void *                                  // O - First element or `NULL` if the array is empty
 cupsArrayGetFirst(cups_array_t *a)      // I - Array
@@ -224,6 +209,8 @@ cupsArrayGetFirst(cups_array_t *a)      // I - Array
 // undefined until you call @link cupsArrayFind@, @link cupsArrayGetElement@,
 // @link cupsArrayGetFirst@, or @link cupsArrayGetLast@ to set the current
 // element.
+//
+// @private@
 //
 
 void *                                  // O - Next element or @code NULL@
@@ -240,6 +227,8 @@ cupsArrayGetNext(cups_array_t *a)       // I - Array
 
 //
 // 'cupsCopyString()' - Safely copy a UTF-8 string.
+//
+// @private@
 //
 
 size_t                                  // O - Length of string
@@ -288,49 +277,52 @@ cupsCopyString(char       *dst,         // O - Destination string
 //
 
 static int			compare_overrides(cf_filter_override_t *a, cf_filter_override_t *b);
+#if CUPS_VERSION_MAJOR == 2 && CUPS_VERSION_MINOR < 5
+static const char		*skip_collection(const char *s);
+#endif // CUPS_VERSION_MAJOR == 2 && CUPS_VERSION_MINOR < 5
 static cf_filter_override_t	*copy_override(cf_filter_override_t *is);
 static const char		*get_option(const char *name, size_t num_options, cups_option_t *options);
+static bool			in_ranges(cf_filter_range_t *ranges, size_t num_ranges, int page);
 static bool			parse_media(const char *value, cups_media_t *media);
+static void			parse_ranges(const char *value, cf_filter_range_t **ranges, size_t *num_ranges);
 
 
 //
-// 'cfFilterOptionsIsPageInRange()' - Check whether a page number is included in the "page-ranges" value(s).
+// '_cfFilterOptionsIsInputPageInRange()' - Check whether an input page number is included in the "input-page-ranges" value(s).
+//
+// @private@
 //
 
 bool	       // O - `true` if page in ranges, `false` otherwise
-cfFilterOptionsIsPageInRange(cf_filter_options_t *ippo,  // I - IPP options
-                             int           page)	 // I - Page number (starting at 1)
+_cfFilterOptionsIsInputPageInRange(cf_filter_options_t *ippo,  // I - IPP options
+                                   int           page)	      // I - Input page number (starting at 1)
 {
-  size_t	i;			        // Looping var
-
-  if (!ippo)
-    return (true);
-
-  if (ippo->page_set == CF_FILTER_PAGESET_ODD && (page % 2) == 0)
-    return (false); 
-
-  if (ippo->page_set == CF_FILTER_PAGESET_EVEN && (page % 2) != 0)
-    return (false);
-
-  if (ippo->num_page_ranges == 0)
-    return (true);
-
-  for (i = 0; i < ippo->num_page_ranges; i ++)
-  {
-    if (page >= ippo->page_ranges[i].lower && page <= ippo->page_ranges[i].upper)
-      return (true);
-  }
-
-  return (false);
+  return (!ippo || in_ranges(ippo->input_page_ranges, ippo->num_input_page_ranges, page));
 }
 
 
 //
-// 'cfFilterOptionsDelete()' - Free memory used by IPP options.
+// '_cfFilterOptionsIsPageInRange()' - Check whether an output page number is included in the "page-ranges" value(s).
+//
+// @private@
+//
+
+bool	       // O - `true` if page in ranges, `false` otherwise
+_cfFilterOptionsIsPageInRange(cf_filter_options_t *ippo,  // I - IPP options
+                              int           page)	 // I - Output page number (starting at 1)
+{
+  return (!ippo || in_ranges(ippo->page_ranges, ippo->num_page_ranges, page));
+}
+
+
+//
+// '_cfFilterOptionsDelete()' - Free memory used by IPP options.
+//
+// @private@
 //
 
 void
-cfFilterOptionsDelete(cf_filter_options_t *ippo)	// I - IPP options
+_cfFilterOptionsDelete(cf_filter_options_t *ippo)	// I - IPP options
 {
   // Range check input...
   if (!ippo)
@@ -338,19 +330,23 @@ cfFilterOptionsDelete(cf_filter_options_t *ippo)	// I - IPP options
 
   // Free memory
   cupsArrayDelete(ippo->overrides);
+  free(ippo->input_page_ranges);
+  free(ippo->page_ranges);
   free(ippo);
 }
 
 //
-// 'cfFilterOptionsCreate()' - Allocate memory for IPP options and populate.
+// '_cfFilterOptionsCreate()' - Allocate memory for IPP options and populate.
 //
 // This function initializes an `cf_filter_options_t` structure from the environment
 // and command-line options passed in "num_options" and "options".
 //
+// @private@
+//
 
 cf_filter_options_t *			    // O - IPP options
-cfFilterOptionsCreate(size_t num_options,   // I - Number of command-line options
-              cups_option_t *options)	    // I - Command-line options
+_cfFilterOptionsCreate(size_t num_options,   // I - Number of command-line options
+               cups_option_t *options)	    // I - Command-line options
 {
   cf_filter_options_t	*ippo;		// IPP options
   const char	*value;			// Option value...
@@ -375,9 +371,15 @@ cfFilterOptionsCreate(size_t num_options,   // I - Number of command-line option
   ippo->orientation_requested      = CF_FILTER_ORIENT_NONE;
   ippo->page_set      		   = CF_FILTER_PAGESET_ALL;
   ippo->reverse_order 		   = false;
+  ippo->even_duplex                = false;
   ippo->mirror                     = false;
   ippo->pdf_auto_rotate            = false;
+  ippo->page_top                   = -1;
+  ippo->page_left                  = -1;
+  ippo->page_right                 = -1;
+  ippo->page_bottom                = -1;
 
+  cupsCopyString(ippo->number_up_layout, "lrtb", sizeof(ippo->number_up_layout));
   cupsCopyString(ippo->page_border, "none", sizeof(ippo->page_border));
   cupsCopyString(ippo->page_label, "", sizeof(ippo->page_label));
   cupsCopyString(ippo->job_name, "Untitled", sizeof(ippo->job_name));
@@ -413,16 +415,26 @@ cfFilterOptionsCreate(size_t num_options,   // I - Number of command-line option
       ippo->reverse_order = true;
   }
 
-  if (get_option("landscape", num_options, options))
+  if ((value = get_option("landscape", num_options, options)) != NULL &&
+      strcasecmp(value, "false") && strcasecmp(value, "off") &&
+      strcasecmp(value, "no"))
   {
     ippo->orientation_requested = CF_FILTER_ORIENT_LANDSCAPE;
   }
 
-  if ((value = get_option("Duplex", num_options, options)) != NULL &&
-    (!strcasecmp(value, "true") || !strcasecmp(value, "on") || !strcasecmp(value, "yes")))
+  if ((value = get_option("Duplex", num_options, options)) != NULL)
   {
-    cupsCopyString(ippo->sides, "two-sided-long-edge", sizeof(ippo->sides));
+    if (!strcasecmp(value, "true") || !strcasecmp(value, "on") || !strcasecmp(value, "yes") ||
+        !strcasecmp(value, "DuplexNoTumble"))
+      cupsCopyString(ippo->sides, "two-sided-long-edge", sizeof(ippo->sides));
+    else if (!strcasecmp(value, "DuplexTumble"))
+      cupsCopyString(ippo->sides, "two-sided-short-edge", sizeof(ippo->sides));
   }
+
+  if ((value = get_option("even-duplex", num_options, options)) != NULL &&
+      (!strcasecmp(value, "true") || !strcasecmp(value, "on") ||
+       !strcasecmp(value, "yes")))
+    ippo->even_duplex = true;
 
   if ((value = get_option("Collate", num_options, options)) != NULL &&
     (!strcasecmp(value, "true") || !strcasecmp(value, "on") || !strcasecmp(value, "yes")))
@@ -430,13 +442,22 @@ cfFilterOptionsCreate(size_t num_options,   // I - Number of command-line option
     ippo->multiple_document_handling = CF_FILTER_HANDLING_COLLATED_COPIES;
   }
 
-  if (get_option("fitplot", num_options, options))
+  if (((value = get_option("fitplot", num_options, options)) != NULL ||
+       (value = get_option("fit-to-page", num_options, options)) != NULL) &&
+      strcasecmp(value, "false") && strcasecmp(value, "off") &&
+      strcasecmp(value, "no"))
     ippo->print_scaling = CF_FILTER_SCALING_FIT;
 
-  if (get_option("fill", num_options, options))
+  if ((value = get_option("fill", num_options, options)) != NULL &&
+      (!strcasecmp(value, "true") || !strcasecmp(value, "yes")))
     ippo->print_scaling = CF_FILTER_SCALING_FILL;
 
-  if ((value = get_option("mirror", num_options, options)) != NULL)
+  if ((value = get_option("crop-to-fit", num_options, options)) != NULL &&
+      (!strcasecmp(value, "true") || !strcasecmp(value, "yes")))
+    ippo->print_scaling = CF_FILTER_SCALING_NONE;
+
+  if ((value = get_option("mirror", num_options, options)) != NULL ||
+      (value = get_option("mirror-print", num_options, options)) != NULL)
   {
     if (!strcasecmp(value, "true") || !strcasecmp(value, "on") || 
         !strcasecmp(value, "yes"))
@@ -457,8 +478,16 @@ cfFilterOptionsCreate(size_t num_options,   // I - Number of command-line option
   if ((value = get_option("page-bottom", num_options, options)) != NULL)
     ippo->page_bottom = atoi(value);
 
-  if ((value = get_option("page-label", num_options, options)) != NULL)
+  // The CUPS server's classification comes first, like in 2.1.x...
+  if ((value = getenv("CLASSIFICATION")) != NULL)
     cupsCopyString(ippo->page_label, value, sizeof(ippo->page_label));
+
+  if ((value = get_option("page-label", num_options, options)) != NULL)
+  {
+    if (ippo->page_label[0])
+      cupsConcatString(ippo->page_label, " - ", sizeof(ippo->page_label));
+    cupsConcatString(ippo->page_label, value, sizeof(ippo->page_label));
+  }
 
   if (((value = get_option("copies", num_options, options)) != NULL ||
        (value = get_option("Copies", num_options, options)) != NULL ||
@@ -498,6 +527,7 @@ cfFilterOptionsCreate(size_t num_options,   // I - Number of command-line option
     if (!strcasecmp(value, "shuffle-only"))
       ippo->booklet = CF_PDFTOPDF_BOOKLET_JUST_SHUFFLE;
     else if (!strcasecmp(value, "yes") ||
+             !strcasecmp(value, "on") ||
              !strcasecmp(value, "true") ||
              !strcasecmp(value, "booklet"))
       ippo->booklet = CF_PDFTOPDF_BOOKLET_ON;
@@ -589,6 +619,9 @@ cfFilterOptionsCreate(size_t num_options,   // I - Number of command-line option
   if ((value = get_option("number-up", num_options, options)) != NULL && (intvalue = atoi(value)) >= 1)
     ippo->number_up = intvalue;
 
+  if ((value = get_option("number-up-layout", num_options, options)) != NULL)
+    cupsCopyString(ippo->number_up_layout, value, sizeof(ippo->number_up_layout));
+
   if ((value = get_option("orientation-requested", num_options, options)) != NULL &&
     (intvalue = atoi(value), intvalue >= CF_FILTER_ORIENT_PORTRAIT && intvalue <= CF_FILTER_ORIENT_NONE))
   {
@@ -618,33 +651,13 @@ cfFilterOptionsCreate(size_t num_options,   // I - Number of command-line option
     }
   }
 
+  // "input-page-ranges" selects input pages before number-up, booklet, ...,
+  // "page-ranges" the output pages after them, like in 2.1.x...
+  if ((value = get_option("input-page-ranges", num_options, options)) != NULL)
+    parse_ranges(value, &ippo->input_page_ranges, &ippo->num_input_page_ranges);
+
   if ((value = get_option("page-ranges", num_options, options)) != NULL)
-  {
-    // Parse comma-delimited page ranges...
-    const char	*ptr;			// Pointer into value
-    int		first, last;		// First and last page
-
-    ptr = value;
-    while (ptr && *ptr && isdigit(*ptr & 255))
-    {
-      first = (int)strtol(ptr, (char **)&ptr, 10);
-
-      if (ptr && *ptr == '-')
-        last = (int)strtol(ptr + 1, (char **)&ptr, 10);
-      else
-        last = first;
-
-      if (ippo->num_page_ranges < (sizeof(ippo->page_ranges) / sizeof(ippo->page_ranges[0])))
-      {
-        ippo->page_ranges[ippo->num_page_ranges].lower = first;
-        ippo->page_ranges[ippo->num_page_ranges].upper = last;
-        ippo->num_page_ranges ++;
-      }
-
-      if (ptr && *ptr == ',')
-        ptr ++;
-    }
-  }
+    parse_ranges(value, &ippo->page_ranges, &ippo->num_page_ranges);
 
   if ((value = get_option("print-color-mode", num_options, options)) != NULL)
     cupsCopyString(ippo->print_color_mode, value, sizeof(ippo->print_color_mode));
@@ -807,7 +820,22 @@ cfFilterOptionsCreate(size_t num_options,   // I - Number of command-line option
       if (*nextcol == ',')
         nextcol ++;
 
+#if CUPS_VERSION_MAJOR == 2 && CUPS_VERSION_MINOR < 5
+      // CUPS 2.4's cupsParseOptions() has no "end" argument and can read
+      // past nested braces, so find the end of this collection value
+      // ourselves and only give it that part
+      {
+        const char	*colend = skip_collection(nextcol);
+        char		*colstr = strndup(nextcol, (size_t)(colend - nextcol));
+
+        col     = NULL;
+        num_col = cupsParseOptions(colstr, NULL, 0, &col);
+        free(colstr);
+        nextcol = colend;
+      }
+#else
       num_col = cupsParseOptions(nextcol, &nextcol, 0, &col);
+#endif // CUPS_VERSION_MAJOR == 2 && CUPS_VERSION_MINOR < 5
 
       memset(&override, 0, sizeof(override));
 
@@ -856,8 +884,18 @@ cfFilterOptionsCreate(size_t num_options,   // I - Number of command-line option
         override.orientation_requested = (cf_filter_orient_t)intvalue;
 
       cupsArrayAdd(ippo->overrides, &override);
+      cupsFreeOptions(num_col, col);
     }
   }
+
+  // Auto-rotate pages to fit the paper unless an orientation was
+  // requested; "pdfAutoRotate"/"pdftopdfAutoRotate" override the default...
+  ippo->pdf_auto_rotate = ippo->orientation_requested == CF_FILTER_ORIENT_NONE;
+
+  if ((value = get_option("pdfAutoRotate", num_options, options)) != NULL ||
+      (value = get_option("pdftopdfAutoRotate", num_options, options)) != NULL)
+    ippo->pdf_auto_rotate = strcasecmp(value, "false") &&
+			    strcasecmp(value, "off") && strcasecmp(value, "no");
 
   // Return the final IPP options...
   return (ippo);
@@ -891,6 +929,47 @@ compare_overrides(cf_filter_override_t *a,	// I - First override
   else
     return (0);
 }
+
+
+#if CUPS_VERSION_MAJOR == 2 && CUPS_VERSION_MINOR < 5
+//
+// 'skip_collection()' - Skip over one "{...}" collection value.
+//
+
+static const char *			// O - Pointer after the collection value
+skip_collection(const char *s)		// I - Start of the collection value
+{
+  int	depth = 0;			// Brace nesting depth
+  char	quote = '\0';			// Current quote character
+
+
+  while (*s)
+  {
+    if (*s == '\\' && s[1])
+    {
+      // Skip the escaped character
+      s += 2;
+      continue;
+    }
+
+    if (quote)
+    {
+      if (*s == quote)
+        quote = '\0';
+    }
+    else if (*s == '\'' || *s == '\"')
+      quote = *s;
+    else if (*s == '{')
+      depth ++;
+    else if (*s == '}' && --depth <= 0)
+      return (s + 1);
+
+    s ++;
+  }
+
+  return (s);
+}
+#endif // CUPS_VERSION_MAJOR == 2 && CUPS_VERSION_MINOR < 5
 
 
 //
@@ -945,6 +1024,32 @@ get_option(const char    *name,		// I - Attribute name
   }
 
   return (value);
+}
+
+
+//
+// 'in_ranges()' - Check whether a page number is in the ranges, all pages
+//                 are when there are no ranges.
+//
+
+static bool				// O - `true` if page in ranges
+in_ranges(cf_filter_range_t *ranges,	// I - Ranges
+          size_t            num_ranges,	// I - Number of ranges
+          int               page)	// I - Page number (starting at 1)
+{
+  size_t	i;			// Looping var
+
+
+  if (num_ranges == 0)
+    return (true);
+
+  for (i = 0; i < num_ranges; i ++)
+  {
+    if (page >= ranges[i].lower && page <= ranges[i].upper)
+      return (true);
+  }
+
+  return (false);
 }
 
 
@@ -1091,5 +1196,52 @@ parse_media(const char   *value,	// I - "media" or "media-col" value
 
   // Return...
   return (ret);
+}
+
+
+//
+// 'parse_ranges()' - Parse comma-delimited page ranges.
+//
+
+static void
+parse_ranges(const char        *value,		// I - "page-ranges" value
+             cf_filter_range_t **ranges,	// O - Ranges, free() when done
+             size_t            *num_ranges)	// O - Number of ranges
+{
+  const char	*ptr;				// Pointer into value
+  int		first, last;			// First and last page
+  size_t	alloc_ranges = 0;		// Allocated ranges
+  cf_filter_range_t *temp;			// New ranges array
+
+
+  ptr = value;
+  while (ptr && *ptr && (isdigit(*ptr & 255) || *ptr == '-'))
+  {
+    // "-N" means pages 1 to N, "N-" page N to the end
+    first = *ptr == '-' ? 1 : (int)strtol(ptr, (char **)&ptr, 10);
+
+    if (ptr && *ptr == '-')
+    {
+      ptr ++;
+      last = isdigit(*ptr & 255) ? (int)strtol(ptr, (char **)&ptr, 10) : INT_MAX;
+    }
+    else
+      last = first;
+
+    if (*num_ranges >= alloc_ranges)
+    {
+      alloc_ranges = alloc_ranges ? 2 * alloc_ranges : 16;
+      if ((temp = realloc(*ranges, alloc_ranges * sizeof(cf_filter_range_t))) == NULL)
+        break;
+      *ranges = temp;
+    }
+
+    (*ranges)[*num_ranges].lower = first;
+    (*ranges)[*num_ranges].upper = last;
+    (*num_ranges) ++;
+
+    if (ptr && *ptr == ',')
+      ptr ++;
+  }
 }
 

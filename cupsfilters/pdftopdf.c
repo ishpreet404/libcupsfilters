@@ -27,6 +27,7 @@
 #include "pdftopdf-private.h"
 
 #include <stdarg.h>
+#include <errno.h>
 
 #define MAX_VISITED 20
 
@@ -36,57 +37,6 @@ static int              Verbosity = 0;
 #define XFORM_TEXT_HEIGHT       12.0    // Point height of plain text output
 #define XFORM_TEXT_WIDTH        0.6     // Width of monospaced characters
 
-
-//
-// 'pdfio_start_page()' - Start a page.
-//
-// This function applies a transform on the back side pages.
-//
-
-static pdfio_stream_t * 		// O - Page content stream
-pdfio_start_page(xform_prepare_t *p,    // I - Preparation data
-                 pdfio_dict_t    *dict, // I - Page dictionary
-                 const pdfio_rect_t *media) // I - Page media box
-{
-  pdfio_stream_t        *st;            // Page content stream
-
-  if ((st = pdfioFileCreatePage(p->pdf, dict)) != NULL)
-  {
-    if (p->use_duplex_xform && !(pdfioFileGetNumPages(p->pdf) & 1))
-    {
-      pdfio_matrix_t duplex_xform =
-      {
-        { p->duplex_xform[0][0], p->duplex_xform[0][1] },
-        { p->duplex_xform[1][0], p->duplex_xform[1][1] },
-        { p->duplex_xform[2][0], p->duplex_xform[2][1] }
-      };
-      if (duplex_xform[0][0] < 0.0)
-        duplex_xform[2][0] = media->x2;
-      if (duplex_xform[1][1] < 0.0)
-        duplex_xform[2][1] = media->y2;
-      pdfioContentSave(st);
-      pdfioContentMatrixConcat(st, duplex_xform);
-    }
-  }
-
-  return (st);
-}
-
-//
-// 'pdfio_end_page()' - End a page.
-//
-// This function restores graphics state when ending a back side page.
-//
-
-static void
-pdfio_end_page(xform_prepare_t *p,      // I - Preparation data
-               pdfio_stream_t  *st)     // I - Page content stream
-{
-  if (p->use_duplex_xform && !(pdfioFileGetNumPages(p->pdf) & 1))
-    pdfioContentRestore(st);
-
-  pdfioStreamClose(st);
-}
 
 //
 // 'generate_job_error_sheet()' - Generate a job error sheet.
@@ -121,7 +71,7 @@ generate_job_error_sheet(
   for (i = 0; i < count; i ++)
   {
     // Create the error sheet...
-    st = pdfio_start_page(p, dict, &p->media);
+    st = pdfioFileCreatePage(p->pdf, dict);
 
     // The job error sheet is a banner with the following information:
     //
@@ -174,7 +124,7 @@ generate_job_error_sheet(
       pdfioContentTextShow(st, false, "  No Warnings\n");
 
     pdfioContentTextEnd(st);
-    pdfio_end_page(p, st);
+    pdfioStreamClose(st);
   }
 
   return (true);
@@ -210,7 +160,7 @@ generate_job_sheets(
   // Create pages...
   for (i = 0; i < count; i ++)
   {
-    st = pdfio_start_page(p, dict, &p->media);
+    st = pdfioFileCreatePage(p->pdf, dict);
 
     // The job sheet is a banner with the following information:
     //
@@ -232,7 +182,7 @@ generate_job_sheets(
       pdfioContentTextShowf(st, false, "Message: %s\n", p->options->job_sheet_message);
 
     pdfioContentTextEnd(st);
-    pdfio_end_page(p, st);
+    pdfioStreamClose(st);
   }
 
   return (true);
@@ -272,6 +222,70 @@ job_sheet_wanted(const char *job_sheets,// I - "job-sheets" value
     len = strlen(value);
 
   return (len > 0 && (len != 4 || strncasecmp(value, "none", 4)));
+}
+
+
+//
+// 'job_option_requested()' - Check whether the job sets an option.
+//
+// Like _cfFilterOptionsCreate(), this looks at the job's options (together
+// with the job's IPP attributes) and at the "IPP_NAME" and
+// "IPP_NAME_DEFAULT" environment variables.
+//
+
+static bool				// O - `true` if set, `false` otherwise
+job_option_requested(
+    const char    *name,		// I - Option name
+    int           num_options,		// I - Number of job options
+    cups_option_t *options)		// I - Job options and attributes
+{
+  char		env[256],		// Environment variable name
+		*ptr;			// Pointer into name
+  size_t	len;			// Length of name
+
+
+  if (cupsGetOption(name, num_options, options))
+    return (true);
+
+  snprintf(env, sizeof(env), "IPP_%s", name);
+  for (ptr = env + 4; *ptr; ptr ++)
+  {
+    if (*ptr == '-')
+      *ptr = '_';
+    else
+      *ptr = (char)toupper(*ptr & 255);
+  }
+
+  if (getenv(env))
+    return (true);
+
+  len = strlen(env);
+  snprintf(env + len, sizeof(env) - len, "_DEFAULT");
+
+  return (getenv(env) != NULL);
+}
+
+
+//
+// 'output_order_requested()' - Check whether the job asks for an output
+//                              order, page delivery, or output bin.
+//
+// This checks the same options and environment variables from which
+// _cfFilterOptionsCreate() sets the "reverse_order", "page_delivery", and
+// "output_bin" members of the filter options.
+//
+
+static bool				// O - `true` if requested, `false` otherwise
+output_order_requested(
+    cf_filter_options_t *options,	// I - IPP options
+    int                 num_job_options,// I - Number of job options
+    cups_option_t       *job_options)	// I - Job options and attributes
+{
+  return (options->output_bin[0] ||
+          job_option_requested("outputorder", num_job_options, job_options) ||
+          cupsGetOption("output-order", num_job_options, job_options) ||
+          job_option_requested("page-delivery", num_job_options,
+			       job_options));
 }
 
 
@@ -342,6 +356,37 @@ page_get_rect(pdfio_obj_t  *page,       // I - Page object
   return (false);
 }
 
+//
+// 'page_larger_than_media()' - Is a page too large for the output media?
+//
+// This uses 2% of tolerance and checks both orientations, like the
+// QPDF-based pdftopdf filter of libcupsfilters 2.1.x did for the
+// "print-scaling=auto"/"auto-fit" decision...
+//
+
+static bool				// O - `true` if the page is too large
+page_larger_than_media(
+    pdfio_obj_t  *page,			// I - Page object or NULL
+    pdfio_rect_t *media)		// I - Output media box
+{
+  pdfio_rect_t	rect;			// Page rectangle
+  double	w, h;			// Page dimensions, 2% tolerance
+
+
+  if (!page)
+    return (false);
+
+  if (!page_get_rect(page, "CropBox", &rect) &&
+      !page_get_rect(page, "MediaBox", &rect))
+    return (false);
+
+  w = (rect.x2 - rect.x1) * 100.0 / 102.0;
+  h = (rect.y2 - rect.y1) * 100.0 / 102.0;
+
+  return ((w > (media->x2 - media->x1) || h > (media->y2 - media->y1)) &&
+	  (h > (media->x2 - media->x1) || w > (media->y2 - media->y1)));
+}
+
 
 //
 // 'page_get_rotate()' - Look up the inheritable /Rotate attribute for a page,
@@ -403,6 +448,59 @@ prepare_log(xform_prepare_t *p,         // I - Preparation data
     fprintf(stderr, "INFO: %s\n", buffer + 1);
     */
 }
+
+//
+// 'is_true()' - Is an option value "true", "on", or "yes"?
+//
+
+static bool				// O - `true` if set
+is_true(const char *value)		// I - Option value
+{
+  return (!strcasecmp(value, "true") || !strcasecmp(value, "on") ||
+	  !strcasecmp(value, "yes"));
+}
+
+
+//
+// 'write_all()' - Write a buffer completely to a file descriptor.
+//
+
+static int				// O - 0 on success, -1 on failure
+write_all(int        fd,		// I - File descriptor
+	  const char *buffer,		// I - Buffer
+	  size_t     length)		// I - Number of bytes
+{
+  ssize_t	bytes;			// Bytes written
+
+
+  while (length > 0)
+  {
+    if ((bytes = write(fd, buffer, length)) < 0)
+      return (-1);
+
+    buffer += bytes;
+    length -= (size_t)bytes;
+  }
+
+  return (0);
+}
+
+
+//
+// 'pdfio_output_cb()' - Write the PDFio output to the temporary file.
+//
+
+static ssize_t				// O - Bytes written or -1 on error
+pdfio_output_cb(void       *ctx,	// I - File descriptor
+		const void *data,	// I - Data to write
+		size_t     datalen)	// I - Number of bytes
+{
+  if (write_all(*((int *)ctx), data, datalen))
+    return (-1);
+
+  return ((ssize_t)datalen);
+}
+
 
 //
 // 'pdfio_error_cb()' - Log an error from the PDFio library.
@@ -469,7 +567,8 @@ resource_dict_cb(
 	  key = mapname;
 	}
 
-        pdfioDictSetArray(outpage->restype, pdfioStringCreate(outpage->pdf, key), pdfioArrayCopy(outpage->pdf, arrayval));
+        if (!pdfioDictSetArray(outpage->restype, pdfioStringCreate(outpage->pdf, key), pdfioArrayCopy(outpage->pdf, arrayval)))
+          outpage->copy_failed = true;
         break;
 
     case PDFIO_VALTYPE_DICT : // Dictionary
@@ -483,7 +582,8 @@ resource_dict_cb(
 	  key = mapname;
 	}
 
-        pdfioDictSetDict(outpage->restype, pdfioStringCreate(outpage->pdf, key), pdfioDictCopy(outpage->pdf, dictval));
+        if (!pdfioDictSetDict(outpage->restype, pdfioStringCreate(outpage->pdf, key), pdfioDictCopy(outpage->pdf, dictval)))
+          outpage->copy_failed = true;
         break;
 
     case PDFIO_VALTYPE_NAME : // Name
@@ -514,7 +614,8 @@ resource_dict_cb(
 	  key = mapname;
 	}
 
-        pdfioDictSetObj(outpage->restype, pdfioStringCreate(outpage->pdf, key), pdfioObjCopy(outpage->pdf, objval));
+        if (!pdfioDictSetObj(outpage->restype, pdfioStringCreate(outpage->pdf, key), pdfioObjCopy(outpage->pdf, objval)))
+          outpage->copy_failed = true;
         break;
 
     default :
@@ -587,7 +688,8 @@ page_dict_cb(pdfio_dict_t *dict,	// I - Dictionary
     if ((arrayres = pdfioDictGetArray(outpage->resdict, key)) == NULL)
     {
       // Copy array
-      pdfioDictSetArray(outpage->resdict, pdfioStringCreate(outpage->pdf, key), pdfioArrayCopy(outpage->pdf, arrayval));
+      if (!pdfioDictSetArray(outpage->resdict, pdfioStringCreate(outpage->pdf, key), pdfioArrayCopy(outpage->pdf, arrayval)))
+        outpage->copy_failed = true;
     }
     else if (!strcmp(key, "ProcSet"))
     {
@@ -619,9 +721,16 @@ page_dict_cb(pdfio_dict_t *dict,	// I - Dictionary
   {
     // Copy/merge dictionary...
     if ((outpage->restype = pdfioDictGetDict(outpage->resdict, key)) == NULL)
-      pdfioDictSetDict(outpage->resdict, pdfioStringCreate(outpage->pdf, key), pdfioDictCopy(outpage->pdf, dictval));
-    else
-      pdfioDictIterateKeys(dictval, (pdfio_dict_cb_t)resource_dict_cb, outpage);
+    {
+      outpage->restype = pdfioDictCreate(outpage->pdf);
+      if (!outpage->restype ||
+          !pdfioDictSetDict(outpage->resdict, pdfioStringCreate(outpage->pdf, key), outpage->restype))
+      {
+        outpage->copy_failed = true;
+        return (false);
+      }
+    }
+    pdfioDictIterateKeys(dictval, (pdfio_dict_cb_t)resource_dict_cb, outpage);
   }
 
   return (true);
@@ -749,14 +858,26 @@ pdfio_password_cb(void       *cb_data,  // I - Document number
 //
 
 static void
-prepare_number_up(xform_prepare_t *p)	// I - Preparation data
+prepare_number_up(xform_prepare_t *p,	// I - Preparation data
+                  pdfio_obj_t     *page)	// I - First input page or NULL
 {
-  size_t	i,			// Looping var
+  size_t	i, j,			// Looping vars
 		cols,			// Number of columns
-		rows;			// Number of rows
-  pdfio_rect_t	*r;			// Current layout rectangle...
+		rows,			// Number of rows
+		rcols,			// Number of columns as read
+		rrows,			// Number of rows as read
+		col,			// Column as read
+		row;			// Row as read
+  pdfio_rect_t	*r,			// Current layout rectangle...
+		prect;			// Input page rectangle
   double	width,			// Width of layout rectangle
-		height;			// Height of layout rectangle
+		height,			// Height of layout rectangle
+		pwidth,			// Input page width
+		pheight;		// Input page height
+  cf_filter_orient_t orient = p->options->orientation_requested;
+					// Orientation used for the layout
+  const char	*nul = p->options->number_up_layout;
+					// "number-up-layout" value
 
 
   if (p->options->booklet == CF_PDFTOPDF_BOOKLET_ON)
@@ -772,6 +893,13 @@ prepare_number_up(xform_prepare_t *p)	// I - Preparation data
       prepare_log(p, false, "Ignoring \"number-up\" = '%d'.", p->options->number_up);
 
     return;
+  }
+  else if (p->options->number_up > XFORM_MAX_LAYOUT)
+  {
+    // More cells than the layout array holds, print 1-up...
+    p->num_layout = 1;
+
+    prepare_log(p, false, "Ignoring \"number-up\" = '%d'.", p->options->number_up);
   }
   else
   {
@@ -830,50 +958,134 @@ prepare_number_up(xform_prepare_t *p)	// I - Preparation data
   // Then arrange the page rectangles evenly across the page...
   width  = (p->crop.x2 - p->crop.x1) / cols;
   height = (p->crop.y2 - p->crop.y1) / rows;
-  
-  switch (p->options->orientation_requested)
+
+  // copy_page() turns pages that don't fit the cell shape 90 degrees
+  // counter-clockwise, so the sheet is then read like reverse landscape.
+  // Only the first page is checked, like for the whole sheet layout.
+  if ((orient == CF_FILTER_ORIENT_PORTRAIT || orient == CF_FILTER_ORIENT_NONE) && page &&
+      (page_get_rect(page, "CropBox", &prect) || page_get_rect(page, "MediaBox", &prect)))
   {
-    default : // Portrait or "none"...
-        for (i = 0, r = p->layout; i < p->num_layout; i ++, r ++)
-        {
-          r->x1 = p->crop.x1 + width * (i % cols);
-          r->y1 = p->crop.y1 + height * (rows - 1 - i / cols);
-          r->x2 = r->x1 + width;
-          r->y2 = r->y1 + height;
-        }
-        break;
+    pwidth  = prect.x2 - prect.x1;
+    pheight = prect.y2 - prect.y1;
+    if (page_get_rotate(page) % 180)
+    {
+      pwidth  = prect.y2 - prect.y1;
+      pheight = prect.x2 - prect.x1;
+    }
 
-    case CF_FILTER_ORIENT_LANDSCAPE : // Landscape
-        for (i = 0, r = p->layout; i < p->num_layout; i ++, r ++)
-        {
-          r->x1 = p->crop.x1 + width * (cols - 1 - i / rows);
-          r->y1 = p->crop.y1 + height * (rows - 1 - (i % rows));
-          r->x2 = r->x1 + width;
-          r->y2 = r->y1 + height;
-        }
-        break;
+    if ((pwidth > pheight && width < height) || (pwidth < pheight && width > height))
+      orient = CF_FILTER_ORIENT_REVERSE_LANDSCAPE;
+  }
 
-    case CF_FILTER_ORIENT_REVERSE_PORTRAIT : // Reverse portrait
-        for (i = 0, r = p->layout; i < p->num_layout; i ++, r ++)
-        {
-          r->x1 = p->crop.x1 + width * (cols - 1 - (i % cols));
-          r->y1 = p->crop.y1 + height * (i / cols);
-          r->x2 = r->x1 + width;
-          r->y2 = r->y1 + height;
-        }
-        break;
+  if (strlen(nul) != 4 || !strstr("lrtb lrbt rltb rlbt tblr tbrl btlr btrl", nul))
+  {
+    prepare_log(p, false, "Unsupported \"number-up-layout\" = '%s', using 'lrtb'.", nul);
+    nul = "lrtb";
+  }
 
-    case CF_FILTER_ORIENT_REVERSE_LANDSCAPE : // Reverse landscape
-        for (i = 0, r = p->layout; i < p->num_layout; i ++, r ++)
-        {
-          r->x1 = p->crop.x1 + width * (i / rows);
-          r->y1 = p->crop.y1 + height * (i % rows);
-          r->x2 = r->x1 + width;
-          r->y2 = r->y1 + height;
-        }
-        break;
+  // Columns and rows as seen when reading the pages...
+  if (orient == CF_FILTER_ORIENT_LANDSCAPE || orient == CF_FILTER_ORIENT_REVERSE_LANDSCAPE)
+  {
+    rcols = rows;
+    rrows = cols;
+  }
+  else
+  {
+    rcols = cols;
+    rrows = rows;
+  }
+
+  for (i = 0, r = p->layout; i < p->num_layout; i ++, r ++)
+  {
+    // Map cell i through "number-up-layout" to cell j in 'lrtb' order...
+    if (nul[0] == 'l' || nul[0] == 'r')
+    {
+      col = i % rcols;
+      row = i / rcols;
+    }
+    else
+    {
+      col = i / rrows;
+      row = i % rrows;
+    }
+
+    if (strstr(nul, "rl"))
+      col = rcols - 1 - col;
+    if (strstr(nul, "bt"))
+      row = rrows - 1 - row;
+
+    j = p->num_layout == cols * rows ? row * rcols + col : i;
+
+    switch (orient)
+    {
+      default : // Portrait or "none"...
+          r->x1 = p->crop.x1 + width * (j % cols);
+          r->y1 = p->crop.y1 + height * (rows - 1 - j / cols);
+          break;
+
+      case CF_FILTER_ORIENT_LANDSCAPE : // Landscape
+          r->x1 = p->crop.x1 + width * (cols - 1 - j / rows);
+          r->y1 = p->crop.y1 + height * (rows - 1 - (j % rows));
+          break;
+
+      case CF_FILTER_ORIENT_REVERSE_PORTRAIT : // Reverse portrait
+          r->x1 = p->crop.x1 + width * (cols - 1 - (j % cols));
+          r->y1 = p->crop.y1 + height * (j / cols);
+          break;
+
+      case CF_FILTER_ORIENT_REVERSE_LANDSCAPE : // Reverse landscape
+          r->x1 = p->crop.x1 + width * (j / rows);
+          r->y1 = p->crop.y1 + height * (j % rows);
+          break;
+    }
+
+    r->x2 = r->x1 + width;
+    r->y2 = r->y1 + height;
   }
 }
+
+//
+// 'select_outpages()' - Apply "page-ranges" and "page-set" to the output
+//                       pages from 'first' to 'last', after number-up,
+//                       booklet, ..., like 2.1.x did.
+//
+
+static size_t				// O - New end of the output pages
+select_outpages(xform_prepare_t *p,	// I - Preparation data
+                size_t          first,	// I - First output page
+                size_t          last)	// I - End of the output pages
+{
+  size_t	i,			// Looping var
+		end = first,		// New end of the output pages
+		in_range = 0;		// Output pages in "page-ranges"
+
+
+  for (i = first; i < last; i ++)
+  {
+    if (!_cfFilterOptionsIsPageInRange(p->options, (int)(i - first + 1)))
+      continue;
+
+    // "page-set" counts only the output pages in "page-ranges"...
+    in_range ++;
+    if ((p->options->page_set == CF_FILTER_PAGESET_ODD && !(in_range & 1)) ||
+        (p->options->page_set == CF_FILTER_PAGESET_EVEN && (in_range & 1)))
+      continue;
+
+    p->outpages[end ++] = p->outpages[i];
+  }
+
+  if (end < last)
+    memset(p->outpages + end, 0, (last - end) * sizeof(xform_page_t));
+
+  // The even pages of a manual duplex job get a blank back side for the
+  // last odd page, so that both stacks have the same number of sheets...
+  if (p->options->page_set == CF_FILTER_PAGESET_EVEN && (in_range & 1) &&
+      end < XFORM_MAX_PAGES)
+    p->outpages[end ++].pdf = p->pdf;
+
+  return (end);
+}
+
 
 //
 // 'prepare_pages()' - Prepare the pages for the output document.
@@ -888,6 +1100,7 @@ prepare_pages(
   int		page;			// Current page number in output
   size_t	i,			// Looping var
 		current,		// Current output page index
+		doc_first = 0,		// First output page of the document
 		layout;			// Current layout cell
   xform_page_t	*outpage;		// Current output page
   xform_document_t *d;			// Current document
@@ -895,12 +1108,13 @@ prepare_pages(
   bool		reached_max_outpages = false; // Logged the XFORM_MAX_PAGES overflow yet?
 
 
-  if (p->options->booklet == CF_PDFTOPDF_BOOKLET_JUST_SHUFFLE)
+  if (p->options->booklet != CF_PDFTOPDF_BOOKLET_OFF)
   {
     pdfio_obj_t *selected_pages[XFORM_MAX_PAGES] = {NULL};
     size_t selected_page_count = 0;
-    size_t output_page_count;
     size_t signature_size;
+    size_t shuffled_page_count;
+    size_t pages_per_side = p->options->booklet == CF_PDFTOPDF_BOOKLET_ON ? 2 : 1;
 
     // First collect the selected pages in their normal document order.
     for (page = 1, i = num_documents, d = documents; i > 0; i--, d++)
@@ -908,21 +1122,19 @@ prepare_pages(
       while (page <= d->last_page)
       {
         if ((p->options->multiple_document_handling < CF_FILTER_HANDLING_SINGLE_DOCUMENT &&
-             cfFilterOptionsIsPageInRange(p->options, page - d->first_page + 1)) ||
+             _cfFilterOptionsIsInputPageInRange(p->options, page - d->first_page + 1)) ||
             (p->options->multiple_document_handling >= CF_FILTER_HANDLING_SINGLE_DOCUMENT &&
-             cfFilterOptionsIsPageInRange(p->options, page)))
+             _cfFilterOptionsIsInputPageInRange(p->options, page)))
         {
-          // selected_pages is a fixed XFORM_MAX_PAGES-entry array on the stack;
-          // selected_page_count was otherwise unbounded. Past the array's
-          // capacity this would corrupt the stack frame instead of just a heap
-          // struct. The write-site guards on p->outpages[] below independently
-          // cap the actual output, so it's enough to just stop collecting here.
           if (selected_page_count < XFORM_MAX_PAGES)
-          {
-            selected_pages[selected_page_count] =
+            selected_pages[selected_page_count++] =
                 pdfioFileGetPage(d->pdf, (size_t)(page - d->first_page));
+          else if (!reached_max_outpages)
+          {
+            fprintf(stderr, "ERROR: Output page count exceeds the supported "
+                    "maximum of %d; later pages are dropped\n", XFORM_MAX_PAGES);
+            reached_max_outpages = true;
           }
-          selected_page_count++;
         }
         page++;
       }
@@ -931,151 +1143,41 @@ prepare_pages(
         page = 1;
     }
 
-    // A sheet has two sides, so each signature contains four pages per sheet.
+    // "booklet-signature" is a number of pages, rounded up to full sheets of
+    // 4 pages; without it all pages form one signature.
     signature_size = p->options->booklet_signature > 0 ?
-        (size_t)p->options->booklet_signature * 4 : selected_page_count;
-    if (signature_size < 4)
+        (size_t)p->options->booklet_signature : selected_page_count;
+    signature_size = (signature_size + 3) / 4 * 4;
+    if (signature_size == 0)
       signature_size = 4;
 
     // Add blank pages to complete the last signature.
-    output_page_count = (selected_page_count + signature_size - 1) /
-        signature_size * signature_size;
-    if (output_page_count > XFORM_MAX_PAGES)
-    {
-      // p->outpages is a fixed XFORM_MAX_PAGES-entry array; writing or later
-      // reading past it (via p->num_outpages) corrupts/over-reads adjacent
-      // struct fields. Clamping here, not just at the write loop below, keeps
-      // p->num_outpages itself an in-bounds, accurate count of what was
-      // actually written.
-      fprintf(stderr, "ERROR: Output page count exceeds the supported "
-              "maximum of %d; later pages are dropped\n", XFORM_MAX_PAGES);
-      output_page_count = XFORM_MAX_PAGES;
-    }
-    p->num_outpages = output_page_count;
-
-    // Each signature is ordered from the outside inward:
-    // last, first, second, penultimate, ...
-    for (current = 0; current < output_page_count; current++)
-    {
-      size_t signature_start = (current / signature_size) * signature_size;
-      size_t signature_slot = current % signature_size;
-      size_t source_page;
-      size_t pair = signature_slot / 2;
-
-      if ((signature_slot & 1) == 0)
-        source_page = signature_start + signature_size - 1 - pair;
-      else
-        source_page = signature_start + pair;
-
-      p->outpages[current].pdf = p->pdf;
-      if (source_page < selected_page_count)
-        p->outpages[current].input[0] = selected_pages[source_page];
-    }
-  }
-  else if (p->options->booklet == CF_PDFTOPDF_BOOKLET_ON &&
-           p->options->booklet_signature > 0)
-  {
-    pdfio_obj_t *selected_pages[XFORM_MAX_PAGES] = { NULL };
-    size_t selected_page_count = 0;
-    size_t signature_size = (size_t)p->options->booklet_signature * 4;
-    size_t shuffled_page_count;
-
-    // Collect the pages selected for printing.
-    for (page = 1, i = num_documents, d = documents; i > 0; i--, d++)
-    {
-      while (page <= d->last_page)
-      {
-        if ((p->options->multiple_document_handling < CF_FILTER_HANDLING_SINGLE_DOCUMENT &&
-             cfFilterOptionsIsPageInRange(p->options, page - d->first_page + 1)) ||
-            (p->options->multiple_document_handling >= CF_FILTER_HANDLING_SINGLE_DOCUMENT &&
-             cfFilterOptionsIsPageInRange(p->options, page)))
-        {
-          // See the matching comment in the BOOKLET_JUST_SHUFFLE branch above.
-          if (selected_page_count < XFORM_MAX_PAGES)
-          {
-            selected_pages[selected_page_count] =
-                pdfioFileGetPage(d->pdf, (size_t)(page - d->first_page));
-          }
-          selected_page_count++;
-        }
-
-        page++;
-      }
-
-      if (p->options->multiple_document_handling < CF_FILTER_HANDLING_SINGLE_DOCUMENT)
-        page = 1;
-    }
-
-    // Pad each signature to a complete set of sheets, then create 2-up pages.
     shuffled_page_count = (selected_page_count + signature_size - 1) /
         signature_size * signature_size;
-    p->num_outpages = shuffled_page_count / 2;
-    if (p->num_outpages > XFORM_MAX_PAGES)
-    {
-      // p->outpages[output_page], output_page = current / 2, must stay inside
-      // the fixed XFORM_MAX_PAGES-entry array; clamp here so p->num_outpages
-      // and the loop bound below (shuffled_page_count) agree with it.
-      fprintf(stderr, "ERROR: Output page count exceeds the supported "
-              "maximum of %d; later pages are dropped\n", XFORM_MAX_PAGES);
-      p->num_outpages = XFORM_MAX_PAGES;
-      shuffled_page_count = XFORM_MAX_PAGES * 2;
-    }
+    if (shuffled_page_count > XFORM_MAX_PAGES * pages_per_side)
+      shuffled_page_count = XFORM_MAX_PAGES * pages_per_side;
+    p->num_outpages = shuffled_page_count / pages_per_side;
 
-    for (current = 0; current < shuffled_page_count; current ++)
+    // Each signature is ordered from the outside inward:
+    // last, first, second, second to last, ...
+    for (current = 0; current < shuffled_page_count; current++)
     {
       size_t signature_start = (current / signature_size) * signature_size;
       size_t signature_slot = current % signature_size;
-      size_t pair = signature_slot / 2;
       size_t source_page;
-      size_t output_page = current / 2;
-      size_t output_slot = current % 2;
 
-      if ((signature_slot & 1) == 0)
-        source_page = signature_start + signature_size - 1 - pair;
+      if (signature_slot % 4 == 0 || signature_slot % 4 == 3)
+        source_page = signature_start + signature_size - 1 - signature_slot / 2;
       else
-        source_page = signature_start + pair;
+        source_page = signature_start + signature_slot / 2;
 
-      p->outpages[output_page].pdf = p->pdf;
+      outpage      = p->outpages + current / pages_per_side;
+      outpage->pdf = p->pdf;
       if (source_page < selected_page_count)
-        p->outpages[output_page].input[output_slot] = selected_pages[source_page];
+        outpage->input[current % pages_per_side] = selected_pages[source_page];
     }
-  }
-  else if (p->options->booklet == CF_PDFTOPDF_BOOKLET_ON)
-  {
-    // Booklet printing arranges input pages so that the folded output can be
-    // stapled along the midline...
-    p->num_outpages = (size_t)(p->num_inpages + 1) / 2;
-    if (p->num_outpages & 1)
-      p->num_outpages ++;
 
-    for (current = 0, layout = 0, page = 1, i = num_documents, d = documents; i > 0; i --, d ++)
-    {
-      while (page <= d->last_page)
-      {
-	if (p->options->multiple_document_handling < CF_FILTER_HANDLING_SINGLE_DOCUMENT)
-	  use_page = cfFilterOptionsIsPageInRange(p->options, page - d->first_page + 1);
-	else
-	  use_page = cfFilterOptionsIsPageInRange(p->options, page);
-
-  if (use_page)
-        {
-	  if (current < p->num_outpages)
-	    outpage = p->outpages + current;
-	  else
-	    outpage = p->outpages + 2 * p->num_outpages - current - 1;
-
-	  outpage->pdf           = p->pdf;
-	  outpage->input[layout] = pdfioFileGetPage(d->pdf, (size_t)(page - d->first_page));
-	  layout = 1 - layout;
-	  current ++;
-	}
-
-        page ++;
-      }
-
-      if (p->options->multiple_document_handling < CF_FILTER_HANDLING_SINGLE_DOCUMENT)
-        page = 1;
-    }
+    p->num_outpages = select_outpages(p, 0, p->num_outpages);
   }
   else
   {
@@ -1085,9 +1187,9 @@ prepare_pages(
       while (page <= d->last_page)
       {
 	if (p->options->multiple_document_handling < CF_FILTER_HANDLING_SINGLE_DOCUMENT)
-	  use_page = cfFilterOptionsIsPageInRange(p->options, page - d->first_page + 1);
+	  use_page = _cfFilterOptionsIsInputPageInRange(p->options, page - d->first_page + 1);
 	else
-	  use_page = cfFilterOptionsIsPageInRange(p->options, page);
+	  use_page = _cfFilterOptionsIsInputPageInRange(p->options, page);
 
         if (use_page && current >= XFORM_MAX_PAGES)
         {
@@ -1137,9 +1239,20 @@ prepare_pages(
 	  outpage ++;
 	  layout = 0;
         }
+
+        // Separate documents count their output pages from 1 each...
+        current   = select_outpages(p, doc_first, current);
+        outpage   = p->outpages + current;
+        doc_first = current;
       }
       else if (p->options->multiple_document_handling == CF_FILTER_HANDLING_SINGLE_NEW_SHEET && (current & 1))
       {
+	// This slot is counted in num_outpages below but was never reached by
+	// the use_page loop above, so outpage->pdf is still unset; mark it as
+	// a scheduled blank page the same way the duplex-copies padding and
+	// the fast-copy path already recognize, or it is silently skipped
+	// there while still occupying a slot in the page count.
+	outpage->pdf = p->pdf;
 	current ++;
 	outpage ++;
 	layout = 0;
@@ -1149,12 +1262,20 @@ prepare_pages(
     if (layout)
       current ++;
 
-    p->num_outpages = current;
+    p->num_outpages = select_outpages(p, doc_first, current);
+
+    // The new sheet padding above is done before "page-ranges", which can
+    // leave an odd number of pages again...
+    if (p->options->multiple_document_handling == CF_FILTER_HANDLING_SINGLE_NEW_SHEET &&
+        (p->num_outpages & 1) && p->num_outpages < XFORM_MAX_PAGES)
+      p->outpages[p->num_outpages ++].pdf = p->pdf;
   }
 }
 
 //
 // 'getArrayAsMatrix()' - Convert a PDF array into a transformation matrix.
+//
+// @private@
 //
 
 void
@@ -1181,6 +1302,8 @@ getArrayAsMatrix(pdfio_array_t *array,      // I - PDF array containing 6 matrix
 
 //
 // 'get_flags()' - Get the annotation flags from a PDF annotation dictionary.
+//
+// @private@
 //
 
 double                                            // O - Annotation flags
@@ -1331,6 +1454,8 @@ transform_point(const pdfio_matrix_t matrix,
 //
 // 'transform_rectangle()' - Transform a rectangle using a transformation matrix.
 //
+// @private@
+//
 
 pdfio_rect_t                                              // O - Transformed rectangle
 transform_rectangle(const pdfio_matrix_t matrix,          // I - Transformation matrix
@@ -1368,6 +1493,8 @@ transform_rectangle(const pdfio_matrix_t matrix,          // I - Transformation 
 
 //
 // 'unparse_matrix()' - Convert a transformation matrix into a PDF matrix string.
+//
+// @private@
 //
 
 char*                                     // O - Matrix string, or NULL on error
@@ -1422,6 +1549,8 @@ unparse_matrix(pdfio_matrix_t matrix)     // I - Transformation matrix
 
 //
 // 'getAppearance()' - Get the appearance object for a PDF annotation.
+//
+// @private@
 //
 
 pdfio_obj_t*                                  // O - Appearance object, or NULL if not found
@@ -1510,6 +1639,8 @@ get_pdf_matrix(pdfio_dict_t *d,
 //
 // 'pdfio_annotation_get_content()' - Get the content stream for a PDF annotation.
 //
+// @private@
+//
 
 char*                                                         // O - Content stream string, or NULL on error
 special_pdfio_annotation_get_content(pdfio_obj_t  *annot,     // I - PDF annotation object
@@ -1532,12 +1663,18 @@ special_pdfio_annotation_get_content(pdfio_obj_t  *annot,     // I - PDF annotat
   }
 
   pdfio_rect_t *rect = (pdfio_rect_t *)malloc(sizeof(pdfio_rect_t));
-  if(!pdfioDictGetRect(annot_dict, "Rect", rect))
+  if (!rect)
   {
-    fprintf(stderr, "ERROR: Annotation dict doesn't have a rect\n"); 
+    fprintf(stderr, "ERROR: Unable to allocate annotation rect\n");
     return NULL;
   }
-    
+  if(!pdfioDictGetRect(annot_dict, "Rect", rect))
+  {
+    fprintf(stderr, "ERROR: Annotation dict doesn't have a rect\n");
+    free(rect);
+    return NULL;
+  }
+
   int flags = (int)get_flags(annot_dict);
 
   if (flags & forbidden_flags)
@@ -1601,6 +1738,8 @@ special_pdfio_annotation_get_content(pdfio_obj_t  *annot,     // I - PDF annotat
 //
 // 'pdfio_annotation_get_content()' - Get the content stream for a PDF annotation.
 //
+// @private@
+//
 
 char*                                                   // O - Content stream string, or NULL on error
 pdfio_annotation_get_content(pdfio_obj_t  *annot,       // I - PDF annotation object
@@ -1623,12 +1762,18 @@ pdfio_annotation_get_content(pdfio_obj_t  *annot,       // I - PDF annotation ob
   }
 
   pdfio_rect_t *rect = (pdfio_rect_t *)malloc(sizeof(pdfio_rect_t));
-  if(!pdfioDictGetRect(annot_dict, "Rect", rect))
+  if (!rect)
   {
-    fprintf(stderr, "ERROR: Annotation dict doesn't have a rect\n"); 
+    fprintf(stderr, "ERROR: Unable to allocate annotation rect\n");
     return NULL;
   }
-    
+  if(!pdfioDictGetRect(annot_dict, "Rect", rect))
+  {
+    fprintf(stderr, "ERROR: Annotation dict doesn't have a rect\n");
+    free(rect);
+    return NULL;
+  }
+
   int flags = (int)get_flags(annot_dict);
 
   if (flags & forbidden_flags)
@@ -1748,6 +1893,8 @@ pdfio_annotation_get_content(pdfio_obj_t  *annot,       // I - PDF annotation ob
 //
 // 'merge_resources()' - Merge resources from the PDF dictionary into another.
 //
+// @private@
+//
 
 void 
 merge_resources(pdfio_dict_t *dest,       // I - Destination resource dictionary
@@ -1758,6 +1905,8 @@ merge_resources(pdfio_dict_t *dest,       // I - Destination resource dictionary
 
 //
 // 'extractFontDetails()' - Extract the font key and size from a font description string.
+//
+// @private@
 //
 
 bool                                    // O - Returns true on success, false on failure.
@@ -1880,7 +2029,7 @@ flatten_pdf(xform_prepare_t *p,			// I - Preparation data
     N_object_dict = pdfioObjGetDict(N_object);
     N_stream = pdfioObjOpenStream(N_object, true);
     is_widget = (pdfioObjGetSubtype(Annot_obj) &&
-                 strcmp(pdfioObjGetSubtype(Annot_obj), "/Widget") == 0);
+                 strcmp(pdfioObjGetSubtype(Annot_obj), "Widget") == 0);
 
     process = true;
     if(p->needAppearances && is_widget) 
@@ -1925,8 +2074,8 @@ flatten_pdf(xform_prepare_t *p,			// I - Preparation data
         fprintf(stderr, "DEBUG: Non-widget Annotation\n");
       } 
       
-      char *name = (char *)malloc(sizeof(char) * 32);
-      snprintf(name, 32, "Fxo%d", next_fx);
+      char name[32];
+      snprintf(name, sizeof(name), "Fxo%d", next_fx);
       content = pdfio_annotation_get_content(Annot_obj, name, rotate_val, 
 		      			     forbidden_flags, required_flags);
       if (content)
@@ -1945,9 +2094,10 @@ flatten_pdf(xform_prepare_t *p,			// I - Preparation data
 	pdfio_array_t 	*bbox,			// BBox Array 
 			*matrix;		// Matrix Array
 	pdfio_valtype_t resources_type;		// Page Resource Type(indirect obj, ...)
-	const char 	*field_type;		// Annot Object type(Tx, Ch, Btn, ...)
+	pdfio_stream_t *dst_stream;
+	ssize_t		bytes;
+	bool		copied;
 
-      	p->annotation_contents[i-noAppearanceobjectCount] = content;
 	page_resources = pdfioDictGetDict(outpage->pagedict, "Resources");
 
 	if (!page_resources) 
@@ -1966,6 +2116,9 @@ flatten_pdf(xform_prepare_t *p,			// I - Preparation data
 	if (!N_object_dict) 
 	{ 
 	  fprintf(stderr, "ERROR: Annotation appearance object is missing its dictionary.\n"); 
+	  free(content);
+	  pdfioStreamClose(N_stream);
+	  noAppearanceobjectCount++;
 	  continue;
 	} 
 	
@@ -2015,76 +2168,28 @@ flatten_pdf(xform_prepare_t *p,			// I - Preparation data
 	   
 	form_xobj = pdfioFileCreateObj(outpage->pdf, form_xobj_dict);
 	
-	field_type = pdfioDictGetName(Annot_dict, "FT");
-	if (field_type && (strcmp(field_type, "Tx") == 0 || strcmp(field_type, "Ch") == 0))
-	{ 
-	  const char 	*field_value, 		// Annot Object Value
-			*da_string;		// Default Appearance string
+	copied = false;
+	if (form_xobj &&
+	    (dst_stream = pdfioObjCreateStream(form_xobj, PDFIO_FILTER_NONE)) != NULL)
+	{
+	  while ((bytes = pdfioStreamRead(N_stream, buffer, sizeof(buffer))) > 0)
+	    if (!pdfioStreamWrite(dst_stream, buffer, (size_t)bytes))
+	      break;
+	  copied = pdfioStreamClose(dst_stream) && bytes == 0;
+	}
 
-	  field_value = pdfioDictGetName(Annot_dict, "V");
-	  if (!field_value) 
-	    field_value = pdfioDictGetString(Annot_dict, "V");
-
-	  da_string = pdfioDictGetName(Annot_dict, "DA");
-	  if (!da_string) 
-	    da_string = pdfioDictGetString(Annot_dict, "DA");
-
-	  if (field_value && da_string) 
-	  { 
-	    pdfio_stream_t *dst_stream = pdfioObjCreateStream(form_xobj, PDFIO_FILTER_NONE);
-	    if (dst_stream) 
-	    { 
-	      pdfio_rect_t bbox;
-	      pdfioDictGetRect(form_xobj_dict, "BBox", &bbox);
-	      double x = bbox.x1 + 2;
-	      double y = bbox.y1 + (bbox.y2 - bbox.y1) / 4.0;
-	      pdfioStreamPuts(dst_stream, "BT\n"); 
-	      pdfioStreamPrintf(dst_stream, "%s\n", da_string);
-	      pdfioStreamPrintf(dst_stream, "%.2f %.2f Td\n", x, y);
-	      pdfioStreamPrintf(dst_stream, "(%s) Tj\n", field_value);
-	      pdfioStreamPrintf(dst_stream, "ET\n");
-	      pdfioStreamClose(dst_stream);
-	    } 
-	  } 
-        }
-        else 
-      {
-	  size_t obj_num = pdfioObjGetNumber(N_object);
-	  pdfio_dict_t *obj_dict = pdfioObjGetDict(N_object);
-	  fprintf(stderr, "DEBUG: Appearance object (N_object) is number %zu.\n", obj_num);
-	 
-	  if (!obj_dict || !pdfioDictGetType(obj_dict, "Length"))
-	  { 
-	    fprintf(stderr, "ERROR: Object %zu is not a valid stream object. It is missing its dictionary or the required /Length key.\n", obj_num);
-	  }
-	  else
-	  { 
-            // N_stream is already guaranteed to be non-null here
-            pdfio_stream_t *dst_stream = pdfioObjCreateStream(form_xobj, PDFIO_FILTER_NONE);
-            if (!dst_stream)
-            {
-                fprintf(stderr, "ERROR: Failed to create destination stream for Form XObject.\n");
-            }
-            else
-            {
-                pdfio_stream_t *src_stream = N_stream;
-                fprintf(stderr, "DEBUG: Successfully opened source and destination streams. Copying content for object %zu...\n", obj_num);
-                char buffer[4096];
-                ssize_t bytes;
-                size_t total_bytes = 0;
-                while ((bytes = pdfioStreamRead(src_stream, buffer, sizeof(buffer))) > 0)
-                {
-                    pdfioStreamWrite(dst_stream, buffer, (size_t)bytes);
-                    total_bytes += bytes;
-                }
-                fprintf(stderr, "DEBUG: Copied %zu bytes from appearance stream.\n", total_bytes);
-                pdfioStreamClose(dst_stream);
-            }
-	  }
-	
-	pdfioDictSetObj(xobj_dict, pdfioStringCreatef(outpage->pdf, "Fxo%u", (unsigned)next_fx), form_xobj);
-        next_fx++; 
-      }
+	if (copied &&
+	    pdfioDictSetObj(xobj_dict, pdfioStringCreate(outpage->pdf, name), form_xobj))
+	{
+	  p->annotation_contents[i-noAppearanceobjectCount] = content;
+	  next_fx++;
+	}
+	else
+	{
+	  fprintf(stderr, "ERROR: Unable to copy annotation appearance stream.\n");
+	  free(content);
+	  noAppearanceobjectCount++;
+	}
     } 
   }
   else if(process && Appearance_dict)
@@ -2273,16 +2378,9 @@ flatten_pdf(xform_prepare_t *p,			// I - Preparation data
   } 
   p->num_annotations = count-noAppearanceobjectCount;
  
-  // Start output page content
-  if ((outpage->output = pdfioFileCreatePage(outpage->pdf, outpage->pagedict)) != NULL)
-  {
-    if (p->use_duplex_xform && !(pdfioFileGetNumPages(outpage->pdf) & 1))
-    {
-      pdfioContentSave(outpage->output);
-      pdfioContentMatrixConcat(outpage->output, p->duplex_xform);
-    }
-  }
-  else 
+  // Start output page content.  No back side transform here: this is an
+  // intermediate document of input pages, not of output sheet sides.
+  if ((outpage->output = pdfioFileCreatePage(outpage->pdf, outpage->pagedict)) == NULL)
   {
     fprintf(stderr, "ERROR: not able to create output page stream\n");
     return;
@@ -2296,13 +2394,19 @@ flatten_pdf(xform_prepare_t *p,			// I - Preparation data
 
     if ((st = pdfioPageOpenStream(outpage->input[pg], i, true)) != NULL)
     {
-      fprintf(stderr, "DEBUG: Opened stream %u, resmap[%u]=%p\n", (unsigned)i + 1, (unsigned)pg, (void *)outpage->resmap[pg]);
+      fprintf(stderr, "DEBUG: Opened stream %u\n", (unsigned)i + 1);
+
+      // Separate this stream from the previous content so tokens at the
+      // boundary don't merge (e.g. "Q" + "Q" -> "QQ", Issue #293)...
+      pdfioStreamPuts(outpage->output, "\n");
+
       while ((bytes = pdfioStreamRead(st, buffer, sizeof(buffer))) > 0)
       {
         pdfioStreamWrite(outpage->output, buffer, (size_t)bytes);
       }
+
+      pdfioStreamClose(st);
     }
-    pdfioStreamClose(st);
   }
 
 
@@ -2327,6 +2431,48 @@ flatten_pdf(xform_prepare_t *p,			// I - Preparation data
 
   
 //
+// 'draw_page_label()' - Draw the page label at the top and bottom of a
+//                       layout cell, like libcupsfilters 2.1.x did.
+//
+
+static void
+draw_page_label(pdfio_stream_t *st,	// I - Output page content
+                const char     *label,	// I - Page label
+                pdfio_rect_t   *r)	// I - Layout cell
+{
+  double	margin = 2.25,		// Space around the label
+		height = 12.0;		// Label font size
+
+
+  pdfioContentSave(st);
+
+  // White boxes with a black outline...
+  pdfioContentSetFillColorDeviceGray(st, 1.0);
+  pdfioContentSetStrokeColorDeviceGray(st, 0.0);
+  pdfioContentSetLineWidth(st, 1.0);
+  pdfioContentPathRect(st, r->x1 + margin, r->y2 - height - 2 * margin, r->x2 - r->x1 - 2 * margin, height + 2 * margin);
+  pdfioContentFillAndStroke(st, false);
+  pdfioContentPathRect(st, r->x1 + margin, r->y1 + height + margin, r->x2 - r->x1 - 2 * margin, height + 2 * margin);
+  pdfioContentFillAndStroke(st, false);
+
+  // Black text...
+  pdfioContentSetFillColorDeviceGray(st, 0.0);
+  pdfioContentTextBegin(st);
+  pdfioContentSetTextFont(st, "pagelabel-font", height);
+  pdfioContentTextMoveTo(st, r->x1 + 2 * margin, r->y2 - height - margin);
+  pdfioContentTextShow(st, false, label);
+  pdfioContentTextEnd(st);
+
+  pdfioContentTextBegin(st);
+  pdfioContentSetTextFont(st, "pagelabel-font", height);
+  pdfioContentTextMoveTo(st, r->x1 + 2 * margin, r->y1 + height + 2 * margin);
+  pdfioContentTextShow(st, false, label);
+  pdfioContentTextEnd(st);
+
+  pdfioContentRestore(st);
+}
+
+//
 // 'copy_page()' - Copy the input page to the output page.
 //
 
@@ -2338,14 +2484,23 @@ copy_page(xform_prepare_t *p,		// I - Preparation data
   pdfio_rect_t	input_cell,
 		*cell = p->layout + layout;
 					// Layout cell
+  bool		out_turn;		// Output page gets turned via /Rotate
   pdfio_rect_t	irect;			// Input page rectangle
   double	cwidth,			// Cell width
 		cheight,		// Cell height
-		iwidth,			// Input page width
-		iheight,		// Input page height
 		scaling;		// Scaling factor
-  bool		rotate;			// Rotate 90 degrees?
-  pdfio_matrix_t cm;			// Cell transform matrix
+  int		page_rotate,		// Input page's own /Rotate (0/90/180/270)
+		effective_rotate;	// page_rotate plus any auto-fit 90 degree turn
+  pdfio_rect_t	raw_box,		// Input page rect, moved to the origin
+		visual_box,		// raw_box after page_rotate only (fit decision)
+		final_box;		// raw_box after effective_rotate (layout)
+  double	final_iwidth,		// Input page width after effective_rotate
+		final_iheight;		// Input page height after effective_rotate
+  bool		fit_swap;		// Does an extra 90 degree turn fit the cell better?
+  pdfio_matrix_t cm = { { 1.0, 0.0 }, { 0.0, 1.0 }, { 0.0, 0.0 } },		// Cell transform matrix
+		rotate_m = { { 1.0, 0.0 }, { 0.0, 1.0 }, { 0.0, 0.0 } },	// effective_rotate as a rotation matrix
+		scale_m = { { 1.0, 0.0 }, { 0.0, 1.0 }, { 0.0, 0.0 } },	// Uniform scale by "scaling"
+		translate_m = { { 1.0, 0.0 }, { 0.0, 1.0 }, { 0.0, 0.0 } };	// A translation step of the composition below
   size_t	i,			// Looping var
 		count;			// Number of input page streams
   pdfio_stream_t *st;			// Input page stream
@@ -2363,7 +2518,20 @@ copy_page(xform_prepare_t *p,		// I - Preparation data
   if (!outpage->input[layout])
     return;
 
-  if ((!p->options->pagesize_requested ||
+  out_turn = p->num_layout == 1 &&
+    (p->options->orientation_requested == CF_FILTER_ORIENT_LANDSCAPE ||
+     p->options->orientation_requested == CF_FILTER_ORIENT_REVERSE_LANDSCAPE ||
+     p->options->orientation_requested == CF_FILTER_ORIENT_REVERSE_PORTRAIT);
+
+  if (out_turn)
+  {
+    // The output page gets turned via /Rotate (see prepare_documents()):
+    // center the input page as it is on the (turned) sheet and let
+    // /Rotate do the turn, like libcupsfilters 2.1.x...
+    input_cell = outpage->media;
+    cell = &input_cell;
+  }
+  else if ((!p->options->pagesize_requested ||
        p->options->print_scaling == CF_FILTER_SCALING_NONE) &&
       p->num_layout == 1)
   {
@@ -2426,26 +2594,47 @@ copy_page(xform_prepare_t *p,		// I - Preparation data
   cwidth  = cell->x2 - cell->x1;
   cheight = cell->y2 - cell->y1;
 
-  iwidth  = irect.x2 - irect.x1;
-  iheight = irect.y2 - irect.y1;
+  // The input page's own /Rotate (inherited from its Pages node) says how a
+  // viewer displays it; since this content stream is copied into a fresh
+  // output page that doesn't carry that /Rotate along, bake the equivalent
+  // rotation into the transform instead, same as the already-established
+  // rotation handling for annotations (matrix_rotatex90() et al).
+  page_rotate = ((page_get_rotate(outpage->input[layout]) % 360) + 360) % 360;
 
-  if ((iwidth > iheight && cwidth < cheight) || (iwidth < iheight && cwidth > cheight))
+  raw_box.x1 = 0.0;
+  raw_box.y1 = 0.0;
+  raw_box.x2 = irect.x2 - irect.x1;
+  raw_box.y2 = irect.y2 - irect.y1;
+
+  // Decide whether an additional 90 degree turn fits the cell better, using
+  // the page's real (post-/Rotate) visual dimensions -- a landscape page
+  // saved with a portrait MediaBox and /Rotate 90 is still landscape for
+  // this decision, not portrait.
+  // /Rotate turns the page clockwise, matrix_rotatex90() counter-clockwise.
+  matrix_rotatex90(rotate_m, -page_rotate);
+  visual_box = matrix_transform_rect(rotate_m, raw_box);
+
+  // Turn the content to fit the cell better only when "pdfAutoRotate"
+  // allows it (the default, unless an orientation is requested)...
+  fit_swap = p->options->pdf_auto_rotate &&
+    (((visual_box.x2 - visual_box.x1) > (visual_box.y2 - visual_box.y1) && cwidth < cheight) ||
+     ((visual_box.x2 - visual_box.x1) < (visual_box.y2 - visual_box.y1) && cwidth > cheight));
+
+  effective_rotate = ((fit_swap ? 90 : 0) - page_rotate + 360) % 360;
+
+  matrix_rotatex90(rotate_m, effective_rotate);
+  final_box     = matrix_transform_rect(rotate_m, raw_box);
+  final_iwidth  = final_box.x2 - final_box.x1;
+  final_iheight = final_box.y2 - final_box.y1;
+
+  scaling = cwidth / final_iwidth;
+  if (out_turn && scaling > 1.0)
   {
-    // Need to rotate...
-    rotate  = true;
-    iwidth  = irect.y2 - irect.y1;
-    iheight = irect.x2 - irect.x1;
+    // Turned via /Rotate: keep the original size, /Rotate maps the page
+    // onto the sheet one-to-one...
+    scaling = 1.0;
   }
-  else
-  {
-    // No rotation...
-    rotate = false;
-  }
-
-  fprintf(stderr, "DEBUG: iwidth=%g, iheight=%g, cwidth=%g, cheight=%g, rotate=%s\n", iwidth, iheight, cwidth, cheight, rotate ? "true" : "false");
-
-  scaling = cwidth / iwidth;
-  if (p->options->print_scaling == CF_FILTER_SCALING_NONE)
+  else if (p->options->print_scaling == CF_FILTER_SCALING_NONE)
   {
     // No scaling, keep the input page at its original size...
     scaling = 1.0;
@@ -2453,35 +2642,35 @@ copy_page(xform_prepare_t *p,		// I - Preparation data
   else if (p->options->print_scaling == CF_FILTER_SCALING_FILL)
   {
     // Scale to fill...
-    if ((iheight * scaling) < cheight)
-      scaling = cheight / iheight;
+    if ((final_iheight * scaling) < cheight)
+      scaling = cheight / final_iheight;
   }
   else
   {
     // Scale to fit...
-    if ((iheight * scaling) > cheight)
-      scaling = cheight / iheight;
+    if ((final_iheight * scaling) > cheight)
+      scaling = cheight / final_iheight;
   }
 
- if (rotate)
-  {
-    cm[0][0] = 0.0;
-    cm[0][1] = -scaling;
-    cm[1][0] = scaling;
-    cm[1][1] = 0.0;
-    cm[2][0] = cell->x1 + 0.5 * (cwidth - iwidth * scaling);
-    cm[2][1] = cell->y2 + 0.5 * (cheight - iheight * scaling);
-  }
-  else
-  {
-    cm[0][0] = scaling;
-    cm[0][1] = 0.0;
-    cm[1][0] = 0.0;
-    cm[1][1] = scaling;
-    cm[2][0] = cell->x1 + 0.5 * (cwidth - iwidth * scaling);
-    cm[2][1] = cell->y1 + 0.5 * (cheight - iheight * scaling);
-  }
- 
+  // Compose the full transform: move the input page's own box to the
+  // origin, apply the rotation, slide the rotated box back so its own
+  // lower-left corner is at the origin again (matrix_transform_rect()
+  // already told us where that ended up), scale, then center in the
+  // cell. Each step is applied in that order (matrix_concat(out, A, B)
+  // means "apply B, then A").
+  matrix_translate(translate_m, -irect.x1, -irect.y1);
+  matrix_concat(cm, rotate_m, translate_m);
+
+  matrix_translate(translate_m, -final_box.x1, -final_box.y1);
+  matrix_concat(cm, translate_m, cm);
+
+  matrix_scale(scale_m, scaling, scaling);
+  matrix_concat(cm, scale_m, cm);
+
+  matrix_translate(translate_m,
+		    cell->x1 + 0.5 * (cwidth - final_iwidth * scaling),
+		    cell->y1 + 0.5 * (cheight - final_iheight * scaling));
+  matrix_concat(cm, translate_m, cm);
 
   if (Verbosity)
     fprintf(stderr, "DEBUG: Page %u, cell %u/%u, cm=[%g %g %g %g %g %g], input=%p\n", (unsigned)(outpage - p->outpages + 1), (unsigned)layout + 1, (unsigned)p->num_layout, cm[0][0], cm[0][1], cm[1][0], cm[1][1], cm[2][0], cm[2][1], (void *)outpage->input[layout]);
@@ -2495,6 +2684,20 @@ copy_page(xform_prepare_t *p,		// I - Preparation data
 
   pdfioContentMatrixConcat(outpage->output, cm);
 
+  // The matrix above expects the input box to start at (0,0); a CropBox or
+  // MediaBox can start anywhere, so move its lower-left corner to the
+  // origin and clip to it, like a viewer does...
+  if (irect.x1 != 0.0 || irect.y1 != 0.0)
+  {
+    pdfio_matrix_t offset = { { 1.0, 0.0 }, { 0.0, 1.0 }, { -irect.x1, -irect.y1 } };
+
+    pdfioContentMatrixConcat(outpage->output, offset);
+  }
+
+  pdfioContentPathRect(outpage->output, irect.x1, irect.y1, irect.x2 - irect.x1, irect.y2 - irect.y1);
+  pdfioContentClip(outpage->output, false);
+  pdfioContentPathEnd(outpage->output);
+
   // Copy content streams...
   for (i = 0, count = pdfioPageGetNumStreams(outpage->input[layout]); i < count; i ++)
   {
@@ -2503,6 +2706,11 @@ copy_page(xform_prepare_t *p,		// I - Preparation data
     if ((st = pdfioPageOpenStream(outpage->input[layout], i, true)) != NULL)
     {
       fprintf(stderr, "DEBUG: Opened stream %u, resmap[%u]=%p\n", (unsigned)i + 1, (unsigned)layout, (void *)outpage->resmap[layout]);
+
+      // Separate this stream from the previous content so tokens at the
+      // boundary don't merge (e.g. "Q" + "Q" -> "QQ", Issue #293)...
+      pdfioStreamPuts(outpage->output, "\n");
+
       if (outpage->resmap[layout])
       {
         // Need to map resource names...
@@ -2597,19 +2805,23 @@ copy_page(xform_prepare_t *p,		// I - Preparation data
 
 	      pdfioStreamPuts(outpage->output, resname);
 	    }
-	    else if (buffer[0] == '(')
+	    else if (*bufptr == '(')
 	    {
 	      // Skip string...
 	      bool	done = false;		// Are we done yet?
 	      int	parens = 0;		// Number of parenthesis
 
+	      // Skip the opening parenthesis; each branch below advances past
+	      // the character it looked at...
+	      bufptr ++;
+
 	      do
 	      {
-		bufptr ++;
 		if (bufptr >= bufend)
 		{
 		  // Save what has been skipped so far...
 		  pdfioStreamWrite(outpage->output, bufstart, (size_t)(bufptr - bufstart));
+		  bufstart = bufptr;
 
                   // Read another buffer's worth...
 		  if ((bytes = pdfioStreamRead(st, buffer, sizeof(buffer))) <= 0)
@@ -2643,6 +2855,7 @@ copy_page(xform_prepare_t *p,		// I - Preparation data
 		  {
 		    // Save what has been skipped so far...
 		    pdfioStreamWrite(outpage->output, bufstart, (size_t)(bufptr - bufstart));
+		    bufstart = bufptr;
 
 		    // Read another buffer's worth...
 		    if ((bytes = pdfioStreamRead(st, buffer, sizeof(buffer))) <= 0)
@@ -2690,6 +2903,9 @@ copy_page(xform_prepare_t *p,		// I - Preparation data
   // Restore state...
   pdfioStreamPuts(outpage->output, "\n");
   pdfioContentRestore(outpage->output);
+
+  if (p->options->page_label[0])
+    draw_page_label(outpage->output, p->options->page_label, cell);
 }
 
 
@@ -2705,12 +2921,13 @@ prepare_documents(
     size_t           num_documents,	// I - Number of input documents
     xform_document_t *documents,	// I - Input documents
     cf_filter_options_t  *options,	// I - IPP options
-    const char       *sheet_back,	// I - Back side transform
     char             *outfile,		// I - Output filename buffer
     size_t           outsize,		// I - Output filename buffer size
     const char       *outformat,	// I - Output format
     unsigned         *outpages,		// O - Number of pages
     bool             generate_copies,	// I - Generate copies in output PDF?
+    int              num_job_options,	// I - Number of job options
+    cups_option_t    *job_options,	// I - Job options and attributes
     cf_filter_data_t *data)		// I - Filter data for logging
 {
   bool			ret = false;	// Return value
@@ -2726,8 +2943,31 @@ prepare_documents(
   int			page;		// Current page number
   bool			duplex = !strncmp(options->sides, "two-sided-", 10);
 					// Doing two-sided printing?
+  bool			document_large = false;
+					// Any input page larger than the media?
+  const char		*val;		// Option value
   pdfio_file_t *flattened_pdf;
   char          flattened_pdf_file[1024];
+  int		outfd;			// Output temporary file
+  int		out_rotate = 0;		// /Rotate value for the output pages
+
+  // "orientation-requested" and "landscape" turn the output pages, like
+  // libcupsfilters 2.1.x did; the content stays upright on the portrait
+  // page and a viewer (or rasterizer) turns the sheet...
+  if (options->orientation_requested == CF_FILTER_ORIENT_LANDSCAPE)
+    out_rotate = 270;
+  else if (options->orientation_requested == CF_FILTER_ORIENT_REVERSE_LANDSCAPE)
+    out_rotate = 90;
+  else if (options->orientation_requested == CF_FILTER_ORIENT_REVERSE_PORTRAIT)
+    out_rotate = 180;
+
+  // "landscape" turns in the printer's preferred direction...
+  if (out_rotate == 270 &&
+      cupsGetOption("landscape", num_job_options, job_options) != NULL &&
+      (val = cfIPPAttrEnumValForPrinter(data->printer_attrs, data->job_attrs,
+					"landscape-orientation-requested-preferred")) != NULL &&
+      !strcmp(val, "5"))
+    out_rotate = 90;
 
   // Initialize data for preparing input files for transform...
   memset(&p, 0, sizeof(p));
@@ -2748,48 +2988,83 @@ prepare_documents(
     p.crop.x2 = options->page_width_pt - options->page_right_pt;
     p.crop.y2 = options->page_height_pt - options->page_top_pt;
   }
-  prepare_number_up(&p);
 
-  if (!strncmp(options->sides, "two-sided-", 10) && sheet_back && strcmp(sheet_back, "normal"))
+  // Apply explicit "page-left", "page-right", "page-bottom", "page-top"
+  // margins (in points), mapped according to orientation-requested, unless
+  // overridden by "media-*-margin"...
   {
-    // Need to do a transform on the back side of pages...
-    if (!strcmp(sheet_back, "flipped"))
+    int orient = 0;
+    switch (options->orientation_requested)
     {
-      if (!strcmp(options->sides, "two-sided-short-edge"))
+      case CF_FILTER_ORIENT_LANDSCAPE :         orient = 1; break;
+      case CF_FILTER_ORIENT_REVERSE_PORTRAIT :  orient = 2; break;
+      case CF_FILTER_ORIENT_REVERSE_LANDSCAPE : orient = 3; break;
+      default :                                 orient = 0; break;
+    }
+
+    if (options->page_left >= 0 &&
+        !cupsGetOption("media-left-margin", num_job_options, job_options))
+    {
+      switch (orient)
       {
-	p.use_duplex_xform   = true;
-        p.duplex_xform[0][0] = -1.0;
-        p.duplex_xform[0][1] = 0.0;
-        p.duplex_xform[1][0] = 0.0;
-        p.duplex_xform[1][1] = 1.0;
-        p.duplex_xform[2][0] = p.media.x2;
-        p.duplex_xform[2][1] = 0.0;
-      }
-      else
-      {
-	p.use_duplex_xform   = true;
-        p.duplex_xform[0][0] = 1.0;
-        p.duplex_xform[0][1] = 0.0;
-        p.duplex_xform[1][0] = 0.0;
-        p.duplex_xform[1][1] = -1.0;
-        p.duplex_xform[2][0] = 0.0;
-        p.duplex_xform[2][1] = p.media.y2;
+        case 0 : p.crop.x1 = options->page_left; break;
+        case 1 : p.crop.y1 = options->page_left; break;
+        case 2 : p.crop.x2 = p.media.x2 - options->page_left; break;
+        case 3 : p.crop.y2 = p.media.y2 - options->page_left; break;
       }
     }
-    else if ((!strcmp(sheet_back, "manual-tumble") && !strcmp(options->sides, "two-sided-short-edge")) || (!strcmp(sheet_back, "rotated") && !strcmp(options->sides, "two-sided-long-edge")))
+    if (options->page_right >= 0 &&
+        !cupsGetOption("media-right-margin", num_job_options, job_options))
     {
-      p.use_duplex_xform   = true;
-      p.duplex_xform[0][0] = -1.0;
-      p.duplex_xform[0][1] = 0.0;
-      p.duplex_xform[1][0] = 0.0;
-      p.duplex_xform[1][1] = -1.0;
-      p.duplex_xform[2][0] = p.media.x2;
-      p.duplex_xform[2][1] = p.media.y2;
+      switch (orient)
+      {
+        case 0 : p.crop.x2 = p.media.x2 - options->page_right; break;
+        case 1 : p.crop.y2 = p.media.y2 - options->page_right; break;
+        case 2 : p.crop.x1 = options->page_right; break;
+        case 3 : p.crop.y1 = options->page_right; break;
+      }
+    }
+    if (options->page_bottom >= 0 &&
+        !cupsGetOption("media-bottom-margin", num_job_options, job_options))
+    {
+      switch (orient)
+      {
+        case 0 : p.crop.y1 = options->page_bottom; break;
+        case 1 : p.crop.x1 = options->page_bottom; break;
+        case 2 : p.crop.y2 = p.media.y2 - options->page_bottom; break;
+        case 3 : p.crop.x2 = p.media.x2 - options->page_bottom; break;
+      }
+    }
+    if (options->page_top >= 0 &&
+        !cupsGetOption("media-top-margin", num_job_options, job_options))
+    {
+      switch (orient)
+      {
+        case 0 : p.crop.y2 = p.media.y2 - options->page_top; break;
+        case 1 : p.crop.x2 = p.media.x2 - options->page_top; break;
+        case 2 : p.crop.y1 = options->page_top; break;
+        case 3 : p.crop.x1 = options->page_top; break;
+      }
     }
   }
 
-  if ((p.pdf = pdfioFileCreateTemporary(outfile, outsize, "1.7", &p.media, &p.media, pdfio_error_cb, &p)) == NULL)
+  // No back side transform here: as in the former QPDF-based implementation
+  // (2.1.x), the back side orientation of duplex sheets
+  // (cfGetBackSideOrientation()) is applied by the rasterizing filters
+  // (Ghostscript, pdftoraster, pwgtoraster, ...), and only for raster PDLs.
+  // Applying it here as well would transform the back sides twice.
+
+  // Write via a callback: PDFio then uses a plain cross-reference table,
+  // which write_output() can shift when it inserts the pdftopdf comments
+  if ((outfd = cupsCreateTempFd(NULL, NULL, outfile, outsize)) < 0)
     return (false);
+
+  if ((p.pdf = pdfioFileCreateOutput(pdfio_output_cb, &outfd, "1.7", &p.media, &p.media, pdfio_error_cb, &p)) == NULL)
+  {
+    close(outfd);
+    unlink(outfile);
+    return (false);
+  }
 
   // Loop through the input documents to count pages, etc.
   for (i = num_documents, d = documents, document = 1, page = 1; i > 0; i --, d ++, document ++)
@@ -2865,10 +3140,23 @@ prepare_documents(
 	return (false);
 
       xform_page_ext_t *flattened_page = (xform_page_ext_t*)malloc(sizeof(xform_page_ext_t));
+      if (!flattened_page)
+      {
+        pdfioFileClose(flattened_pdf);
+        unlink(flattened_pdf_file);
+        goto done;
+      }
       flattened_page->pdf = flattened_pdf;
       size_t npages = pdfioFileGetNumPages(d->pdf);
 
       flattened_page->input = (pdfio_obj_t**)malloc(npages * sizeof(pdfio_obj_t*));
+      if (npages && !flattened_page->input)
+      {
+        free(flattened_page);
+        pdfioFileClose(flattened_pdf);
+        unlink(flattened_pdf_file);
+        goto done;
+      }
 
       for (size_t pg = 0; pg < npages; pg++)
       {
@@ -2880,12 +3168,26 @@ prepare_documents(
 	pdfio_dict_t	*pagedict,	// Page dictionary
 			*resdict;	// Resources dictionary
 	pdfio_obj_t	*resobj;	// Resources object
+	pdfio_rect_t	mediabox,	// Input page MediaBox
+			cropbox;	// Input page CropBox
+	int		rotate;		// Input page Rotate
 
 	flattened_page->pagedict = pdfioDictCreate(flattened_pdf);
 	flattened_page->resdict  = pdfioDictCreate(flattened_pdf);
 
-	pdfioDictSetRect(flattened_page->pagedict, "CropBox", &p.media);
-	pdfioDictSetRect(flattened_page->pagedict, "MediaBox", &p.media);
+	// The flattened page is an intermediate copy of the input page, so it
+	// keeps the input page's geometry; the output media size is applied
+	// later when the page is laid out on the sheet...
+	if (!page_get_rect(flattened_page->input[pg], "MediaBox", &mediabox))
+	  mediabox = p.media;
+	if (!page_get_rect(flattened_page->input[pg], "CropBox", &cropbox))
+	  cropbox = mediabox;
+	rotate = page_get_rotate(flattened_page->input[pg]);
+
+	pdfioDictSetRect(flattened_page->pagedict, "CropBox", &cropbox);
+	pdfioDictSetRect(flattened_page->pagedict, "MediaBox", &mediabox);
+	if (rotate)
+	  pdfioDictSetNumber(flattened_page->pagedict, "Rotate", rotate);
 	pdfioDictSetDict(flattened_page->pagedict, "Resources", flattened_page->resdict);
 	pdfioDictSetName(flattened_page->pagedict, "Type", "Page");
 
@@ -2902,13 +3204,17 @@ prepare_documents(
         else if (Verbosity)
           fprintf(stderr, "DEBUG: No Resources for page %u.\n", (unsigned)pg);
 
-	flatten_pdf(&p, flattened_page, pg, an_print, 0);
+	flattened_page->output = NULL;
+	flatten_pdf(&p, flattened_page, pg, an_print, an_hidden);
 
-	pdfio_end_page(&p, flattened_page->output);
+	if (flattened_page->output)
+	  pdfioStreamClose(flattened_page->output);
       }
 
       pdfioFileClose(d->pdf);
       pdfioFileClose(flattened_pdf);
+      free(flattened_page->input);
+      free(flattened_page);
 
       if ((d->pdf = pdfioFileOpen(flattened_pdf_file, NULL, &documents, pdfio_error_cb, &p)) == NULL)
       goto done;
@@ -2933,10 +3239,10 @@ prepare_documents(
     {
       if (options->multiple_document_handling < CF_FILTER_HANDLING_SINGLE_DOCUMENT)
       {
-        if (cfFilterOptionsIsPageInRange(options, page - d->first_page + 1))
+        if (_cfFilterOptionsIsInputPageInRange(options, page - d->first_page + 1))
           d->num_pages ++;
       }
-      else if (cfFilterOptionsIsPageInRange(options, page))
+      else if (_cfFilterOptionsIsInputPageInRange(options, page))
       {
         d->num_pages ++;
       }
@@ -2944,16 +3250,91 @@ prepare_documents(
       page ++;
     }
 
-    if ((d->last_page & 1) && duplex && options->multiple_document_handling != CF_FILTER_HANDLING_SINGLE_DOCUMENT)
+    // With separate documents every document (except the last one, after
+    // which nothing follows that has to start on a new sheet) has to
+    // start on a new sheet when printing two-sided, so pad it to an even
+    // number of pages.  Padding the last document would add a blank back
+    // side after its last page, which the printer should not print...
+    if (i > 1 && (d->last_page & 1) && duplex && options->multiple_document_handling != CF_FILTER_HANDLING_SINGLE_DOCUMENT)
     {
       d->last_page ++;
       page ++;
     }
 
-    if ((d->num_pages & 1) && duplex && options->multiple_document_handling != CF_FILTER_HANDLING_SINGLE_DOCUMENT)
+    if (i > 1 && (d->num_pages & 1) && duplex && options->multiple_document_handling != CF_FILTER_HANDLING_SINGLE_DOCUMENT)
       d->num_pages ++;
 
     p.num_inpages += d->num_pages;
+  }
+
+  prepare_number_up(&p, pdfioFileGetPage(documents[0].pdf, 0));
+
+  // Prepare output pages...
+  prepare_pages(&p, num_documents, documents);
+
+  // Check whether any of the pages that actually get printed is too
+  // large for the output media, for the print-scaling=auto/auto-fit
+  // decision below, like the QPDF-based pdftopdf of libcupsfilters 2.1.x
+  // did. Only the pages left after the page ranges count, and the check
+  // is not needed when the scaling mode is fixed anyway...
+  if (options->print_scaling == CF_FILTER_SCALING_AUTO ||
+      options->print_scaling == CF_FILTER_SCALING_AUTO_FIT)
+  {
+    for (i = p.num_outpages, outpage = p.outpages; i > 0; i --, outpage ++)
+      for (layout = 0; layout < p.num_layout; layout ++)
+	if (page_larger_than_media(outpage->input[layout], &p.media))
+	  document_large = true;
+  }
+
+  // Resolve "print-scaling=auto" and "print-scaling=auto-fit" like the
+  // QPDF-based pdftopdf filter of libcupsfilters 2.1.x did: when the
+  // pages of the document fit on the output media (with 2% tolerance,
+  // in either orientation) and the client did not request exact
+  // attribute fidelity, keep them at their original size, only centered
+  // on the sheet, and let the printer's hardware margins crop what
+  // sticks out. Only scale the pages when the document is too large
+  // for the media, or to fill the page when the printer's printable
+  // area is the whole page...
+  if (options->print_scaling == CF_FILTER_SCALING_AUTO ||
+      options->print_scaling == CF_FILTER_SCALING_AUTO_FIT)
+  {
+    bool	margin_defined =		// Printable area smaller than media?
+		  (p.crop.x1 > 0.0 || p.crop.y1 > 0.0 ||
+		   p.crop.x2 < p.media.x2 || p.crop.y2 < p.media.y2);
+    bool	fidelity =		// Exact attribute fidelity requested?
+		  ((val = cupsGetOption("ipp-attribute-fidelity",
+					num_job_options, job_options)) != NULL &&
+		   is_true(val));
+
+    if (fidelity || document_large)
+    {
+      if (options->print_scaling == CF_FILTER_SCALING_AUTO && !margin_defined)
+	options->print_scaling = CF_FILTER_SCALING_FILL;
+      else
+	options->print_scaling = CF_FILTER_SCALING_FIT;
+
+      if (p.logfunc)
+	p.logfunc(p.logdata, CF_LOGLEVEL_DEBUG,
+		  "cfFilterPDFToPDF: %s, scaling pages to %s the %s.",
+		  fidelity ?
+		      "Exact attribute fidelity requested" :
+		      "Pages too large for output page size",
+		  options->print_scaling == CF_FILTER_SCALING_FILL ? "fill" : "fit",
+		  options->print_scaling == CF_FILTER_SCALING_FILL ? "page" : "printable area");
+    }
+    else
+    {
+      // Do not scale, only center the pages on the sheet and let the
+      // printer's hardware margins crop (cropfit). This must not take
+      // the fast-copy path below, as there the pages would keep their
+      // own size instead of getting centered on the output media...
+      options->print_scaling = CF_FILTER_SCALING_NONE;
+      p.auto_cropfit = true;
+
+      if (p.logfunc)
+	p.logfunc(p.logdata, CF_LOGLEVEL_DEBUG,
+		  "cfFilterPDFToPDF: Pages fit output page size, no scaling, centering, crop if needed.");
+    }
   }
 
   // When doing N-up or booklet printing, the default is to scale to fit unless
@@ -2961,15 +3342,36 @@ prepare_documents(
   if (p.num_layout > 1 && options->print_scaling != CF_FILTER_SCALING_FILL)
     options->print_scaling = CF_FILTER_SCALING_FIT;
 
-  // Prepare output pages...
-  prepare_pages(&p, num_documents, documents);
+  // With two-sided printing every copy (and the end job sheet) has to start
+  // on a new sheet, so the job needs an even number of sides.  Padding the
+  // input pages above does not guarantee that once page ranges or number-up
+  // are applied, so pad the output pages with a blank page as needed.
+  // Only pad when something follows the last page of the document that has
+  // to start on a new sheet: the next copy when pdftopdf generates the
+  // copies itself, or an end job sheet.  The last page of a single copy
+  // must not get a blank back side added, the printer ejects its sheet
+  // after printing it, like the QPDF-based pdftopdf of libcupsfilters
+  // 2.1.x, which only inserted filler pages on request ("even-duplex"),
+  // for reverse output order, or for copies collated in software...
+  if (duplex && (p.num_outpages & 1) && p.num_outpages < XFORM_MAX_PAGES &&
+      (options->even_duplex ||
+       (generate_copies && options->copies > 1) ||
+       job_sheet_wanted(options->job_sheets, true)))
+  {
+    p.outpages[p.num_outpages].pdf = p.pdf;
+    p.num_outpages ++;
+  }
 
   // Add job-sheets content...
   if (job_sheet_wanted(options->job_sheets, false))
     generate_job_sheets(&p);
 
-  // Copy pages to the output file...
-  for (copies = generate_copies ? options->copies : 1; copies > 0; copies --)
+  // Do the pages need to come out in reverse order?  If the job asks for an
+  // output order, page delivery, or output bin, this decides.  Otherwise use
+  // the printer's default output bin and how it stacks the pages, as the
+  // QPDF-based pdftopdf did, so that printers with only a face-up output bin
+  // get the pages in reverse order by default.
+  if (output_order_requested(options, num_job_options, job_options))
   {
     reverse_order = !strcmp(options->output_bin, "face-up");
     if (options->page_delivery >= CF_FILTER_DELIVERY_REVERSE_ORDER_FACE_DOWN)
@@ -2977,7 +3379,19 @@ prepare_documents(
 
     if (options->reverse_order)
       reverse_order = true;
+  }
+  else
+    reverse_order = cfIPPReverseOutput(data->printer_attrs,
+				       data->job_attrs) != 0;
 
+  if (p.logfunc)
+    p.logfunc(p.logdata, CF_LOGLEVEL_DEBUG,
+	      "cfFilterPDFToPDF: Output order: %s",
+	      reverse_order ? "reverse" : "normal");
+
+  // Copy pages to the output file...
+  for (copies = generate_copies ? options->copies : 1; copies > 0; copies --)
+  {
     if (reverse_order)
     {
       outpage = p.outpages + p.num_outpages - 1;
@@ -2989,11 +3403,26 @@ prepare_documents(
       outdir  = 1;
     }
 
-    if (p.num_layout == 1 && 
-        options->print_scaling == CF_FILTER_SCALING_NONE && 
-	strcasecmp(outformat, "image/pwg-raster") && 
+    // The fast copy keeps every page at its own size. That is only right
+    // when no page size got requested: with print-scaling=none and a
+    // requested page size the pages have to be centered on that media
+    // without scaling, turned if their orientation does not match, and
+    // cropped if they are larger, like crop-to-fit in libcupsfilters
+    // 2.1.x. Otherwise a landscape page goes out as a landscape sheet
+    // and the rasterizer shrinks it onto the portrait media (Issues #261,
+    // #274)...
+    if (p.num_layout == 1 &&
+        options->print_scaling == CF_FILTER_SCALING_NONE &&
+	!options->pagesize_requested &&
+	!p.auto_cropfit &&
+	strcasecmp(outformat, "image/pwg-raster") &&
 	strcasecmp(outformat, "image/urf") && 
 	!strcmp(options->page_border, "none") && 
+	!options->page_label[0] &&
+	options->page_left < 0 &&
+	options->page_right < 0 &&
+	options->page_top < 0 &&
+	options->page_bottom < 0 &&
 	!options->mirror && 
 	options->orientation_requested == CF_FILTER_ORIENT_NONE &&
         !p.has_form &&
@@ -3006,12 +3435,51 @@ prepare_documents(
       for (i = p.num_outpages; i > 0; i --, outpage += outdir)
       {
 	if (outpage->input[0])
-	  pdfioPageCopy(p.pdf, outpage->input[0]);
+	{
+	  if (!pdfioPageCopy(p.pdf, outpage->input[0]))
+	  {
+	    // Do not silently drop the page and report success...
+	    if (p.logfunc)
+	      p.logfunc(p.logdata, CF_LOGLEVEL_ERROR,
+			"cfFilterPDFToPDF: Unable to copy output page %u.",
+			(unsigned)(outpage - p.outpages + 1));
+	    goto done;
+	  }
+	}
+	else if (outpage->pdf)
+	{
+	  // Scheduled blank page (two-sided padding), keep it like the
+	  // layout path below does...
+	  pdfio_dict_t *pagedict = pdfioDictCreate(p.pdf);
+					// Page dictionary
+
+	  pdfio_rect_t bmedia = p.media;
+
+	  if (out_rotate && p.num_layout == 1)
+	  {
+	    if (out_rotate != 180)
+	    {
+	      double tmp = bmedia.x2;
+	      bmedia.x2 = bmedia.y2;
+	      bmedia.y2 = tmp;
+	    }
+
+	    pdfioDictSetNumber(pagedict, "Rotate", (double)out_rotate);
+	  }
+
+	  pdfioDictSetRect(pagedict, "CropBox", &bmedia);
+	  pdfioDictSetRect(pagedict, "MediaBox", &bmedia);
+	  pdfioDictSetName(pagedict, "Type", "Page");
+	  pdfioStreamClose(pdfioFileCreatePage(p.pdf, pagedict));
+	}
       }
     }
     else
     {
       // Layout path - merge page resources and do mapping of resources as needed
+      pdfio_obj_t *label_font = options->page_label[0] ?
+          pdfioFileCreateFontObjFromBase(p.pdf, "Helvetica") : NULL;
+
       if (Verbosity)
 	fprintf(stderr, "DEBUG: Doing full layout of %u pages.\n", (unsigned)p.num_outpages);
 
@@ -3038,6 +3506,21 @@ prepare_documents(
 
 	outpage->pagedict = pdfioDictCreate(p.pdf);
 	outpage->resdict  = pdfioDictCreate(p.pdf);
+
+	if (out_rotate && p.num_layout == 1)
+	{
+	  // A requested orientation turns the whole page: the media box gets
+	  // the turned dimensions and /Rotate turns it back for the viewer,
+	  // like libcupsfilters 2.1.x did...
+	  if (out_rotate != 180)
+	  {
+	    double tmp = outpage->media.x2;
+	    outpage->media.x2 = outpage->media.y2;
+	    outpage->media.y2 = tmp;
+	  }
+
+	  pdfioDictSetNumber(outpage->pagedict, "Rotate", (double)out_rotate);
+	}
 
 	pdfioDictSetRect(outpage->pagedict, "CropBox", &outpage->media);
 	pdfioDictSetRect(outpage->pagedict, "MediaBox", &outpage->media);
@@ -3067,17 +3550,39 @@ prepare_documents(
 	  // TODO: Handle inherited resources from parent page objects...
 	}
 
+	if (outpage->copy_failed)
+	{
+	  // Do not silently drop page content and report success...
+	  if (p.logfunc)
+	    p.logfunc(p.logdata, CF_LOGLEVEL_ERROR,
+		      "cfFilterPDFToPDF: Unable to copy resources for output page %u.",
+		      (unsigned)(outpage - p.outpages + 1));
+	  goto done;
+	}
+
+	if (label_font)
+	{
+	  pdfio_dict_t	*fonts;		// Font resources
+
+	  if ((fonts = pdfioDictGetDict(outpage->resdict, "Font")) == NULL)
+	  {
+	    fonts = pdfioDictCreate(p.pdf);
+	    pdfioDictSetDict(outpage->resdict, "Font", fonts);
+	  }
+
+	  pdfioDictSetObj(fonts, "pagelabel-font", label_font);
+	}
+
 	// Now copy the content streams to build the composite page, using the
 	// resource map for any named resources...
-	outpage->output = pdfio_start_page(&p, outpage->pagedict,
-					   &outpage->media);
+	outpage->output = pdfioFileCreatePage(p.pdf, outpage->pagedict);
 
 	for (layout = 0; layout < p.num_layout; layout ++)
 	{
 	  copy_page(&p, outpage, layout);
 	}
 
-	pdfio_end_page(&p, outpage->output);
+	pdfioStreamClose(outpage->output);
 	outpage->output = NULL;
       }
     }
@@ -3108,6 +3613,8 @@ prepare_documents(
   if (!pdfioFileClose(p.pdf))
     ret = false;
 
+  close(outfd);
+
   if (!ret)
   {
     // Remove temporary file...
@@ -3130,6 +3637,8 @@ prepare_documents(
 //
 // 'copy_fd_to_tempfile()' - Coping inputfp data to temp_fp, so that we have a filename, 
 //                         as it is required in pdfioFileOpen API.
+//
+// @private@
 //
 
 int                                   // O - 0 on success, -1 on failure
@@ -3159,6 +3668,125 @@ copy_fd_to_tempfile(int inputfd,      // I - Input file descriptor
 }
 
 //
+// 'write_output()' - Copy the generated PDF to the output, inserting the
+//                    comments for the following filters after the header.
+//
+// PDFio cannot write comments into the header, so they are inserted here,
+// and as they move everything behind them, the cross-reference table and
+// the "startxref" pointer are shifted by their length.
+//
+
+static int				// O - 0 on success, 1 on failure
+write_output(const char   *filename,	// I - Generated PDF file
+	     int          outputfd,	// I - Output file descriptor
+	     int          device_copies,// I - Copies to be made by the device
+	     bool         device_collate,// I - Device collates?
+	     cf_logfunc_t log,		// I - Log function
+	     void         *ld)		// I - Log function data
+{
+  FILE		*fp;			// Generated PDF file
+  char		buffer[8192],		// Line/copy buffer
+		comments[256],		// Comments to insert
+		*ptr;			// Pointer into buffer
+  size_t	bytes,			// Bytes in buffer
+		delta;			// Bytes inserted
+  long		xref_offset,		// Offset of the cross-reference table
+		remaining;		// Bytes before the cross-reference table
+  unsigned long	offset;			// Object offset
+  unsigned	generation;		// Object generation
+  int		startxref = 0;		// Next line holds the xref offset?
+
+
+  if ((fp = fopen(filename, "rb")) == NULL)
+  {
+    if (log) log(ld, CF_LOGLEVEL_ERROR,
+		 "cfFilterPDFToPDF: Unable to open the generated PDF");
+    return (1);
+  }
+
+  // Locate the cross-reference table via the pointer at the end of the file
+  if (fseek(fp, -64L, SEEK_END) ||
+      (bytes = fread(buffer, 1, 64, fp)) < 20)
+    goto corrupt;
+
+  buffer[bytes] = '\0';
+  for (ptr = buffer + bytes - 9; ptr > buffer; ptr --)
+    if (!memcmp(ptr, "startxref", 9))
+      break;
+
+  xref_offset = strtol(ptr + 9, NULL, 10);
+  if (ptr == buffer || xref_offset <= 0 || fseek(fp, xref_offset, SEEK_SET) ||
+      !fgets(buffer, sizeof(buffer), fp) || strcmp(buffer, "xref\n"))
+    goto corrupt;
+
+  // Header line and the comments
+  rewind(fp);
+  if (!fgets(buffer, sizeof(buffer), fp) || strncmp(buffer, "%PDF-", 5))
+    goto corrupt;
+
+  snprintf(comments, sizeof(comments),
+	   "%% This file was generated by pdftopdf\n"
+	   "%%%%PDFTOPDFNumCopies : %d\n"
+	   "%%%%PDFTOPDFCollate : %s\n",
+	   device_copies, device_collate ? "true" : "false");
+  delta = strlen(comments);
+
+  if (write_all(outputfd, buffer, strlen(buffer)) ||
+      write_all(outputfd, comments, delta))
+    goto fail;
+
+  // Objects: Copied unchanged
+  for (remaining = xref_offset - (long)strlen(buffer); remaining > 0;
+       remaining -= (long)bytes)
+  {
+    bytes = (size_t)remaining < sizeof(buffer) ? (size_t)remaining :
+                                                 sizeof(buffer);
+    if (fread(buffer, 1, bytes, fp) != bytes)
+      goto corrupt;
+    if (write_all(outputfd, buffer, bytes))
+      goto fail;
+  }
+
+  // Cross-reference table and trailer: Shift the offsets
+  while (fgets(buffer, sizeof(buffer), fp))
+  {
+    if (strlen(buffer) == 20 && buffer[10] == ' ' && buffer[17] == 'n' &&
+	isdigit(buffer[0] & 255))
+    {
+      offset = strtoul(buffer, NULL, 10) + delta;
+      generation = (unsigned)atoi(buffer + 11);
+      snprintf(buffer, sizeof(buffer), "%010lu %05u n \n", offset, generation);
+    }
+    else if (startxref)
+    {
+      snprintf(buffer, sizeof(buffer), "%ld\n", xref_offset + (long)delta);
+      startxref = 0;
+    }
+    else if (!strcmp(buffer, "startxref\n"))
+      startxref = 1;
+
+    if (write_all(outputfd, buffer, strlen(buffer)))
+      goto fail;
+  }
+
+  fclose(fp);
+  return (0);
+
+  corrupt:
+  if (log) log(ld, CF_LOGLEVEL_ERROR,
+	       "cfFilterPDFToPDF: Generated PDF has no cross-reference table");
+  fclose(fp);
+  return (1);
+
+  fail:
+  if (log) log(ld, CF_LOGLEVEL_ERROR,
+	       "cfFilterPDFToPDF: Unable to write the output");
+  fclose(fp);
+  return (1);
+}
+
+
+//
 // 'cfFilterPDFToPDF()' - Filter a PDF file and write the processed 
 //                      PDF to the output.
 //
@@ -3179,18 +3807,29 @@ cfFilterPDFToPDF(int inputfd,       // I - Input file descriptor
   const char	*output_type = "application/pdf";
   cf_filter_options_t *filter_options;
   xform_document_t file;
+  const char	*val;			// Option value
+  bool		hw_copies,		// Printer makes copies?
+		hw_collate,		// Printer collates?
+		collate = false,	// Collated copies requested?
+		device_collate = false;	// Collate left to the printer?
+  int		device_copies = 1,	// Copies left to the printer
+		ret;			// Return value
 
-  //not confirmed
-  const char         *sheet_back = "normal";
   unsigned           pdf_pages;
+  int		num_options = 0;	// Number of job options
+  cups_option_t	*options = NULL;	// Job options and attributes
 
   memset(&file, 0, sizeof(file));
 
-  filter_options = cfFilterOptionsCreate(data->num_options, data->options);
+  // Options can come as CUPS options or as job IPP attributes, look at both,
+  // as the QPDF-based pdftopdf did
+  num_options = cfJoinJobOptionsAndAttrs(data, num_options, &options);
+
+  filter_options = _cfFilterOptionsCreate(num_options, options);
 
   // CUPS passes the copy count through the standard "copies" filter argument
   // (argv[4], exposed here as data->copies) and strips the "copies" option
-  // from the options string (argv[5]).  cfFilterOptionsCreate() only reads
+  // from the options string (argv[5]).  _cfFilterOptionsCreate() only reads
   // the copy count from the options string, so it defaults to 1 and the
   // requested number of copies is lost.  Honor data->copies as a fallback so
   // that printing multiple copies works for raster drivers going through the
@@ -3198,16 +3837,78 @@ cfFilterPDFToPDF(int inputfd,       // I - Input file descriptor
   if (data->copies > 1 && filter_options->copies <= 1)
     filter_options->copies = data->copies;
 
+  // Without "sides" or "Duplex" in the job, use the printer's default for
+  // "sides", as the QPDF-based pdftopdf did.  With a PPD, libppd provides it
+  // from *DefaultDuplex.  Documents and copies are only padded to whole
+  // sheets, and reversed pages are only paired correctly on the sheets, if
+  // pdftopdf knows that the job is printed duplex.
+  if (!job_option_requested("sides", num_options, options) &&
+      !job_option_requested("Duplex", num_options, options) &&
+      (val = cfIPPAttrEnumValForPrinter(data->printer_attrs, data->job_attrs,
+					"sides")) != NULL)
+    snprintf(filter_options->sides, sizeof(filter_options->sides), "%s", val);
+
+  // Hardware or software copies?  libppd tells us with the "hardware-copies"
+  // and "hardware-collate" options, otherwise PDF printers are assumed to
+  // make and collate the copies themselves and raster drivers to need
+  // software copies.  Copies left to the printer are passed on to the
+  // following filters with the "%%PDFTOPDFNumCopies" comment.
+  if ((val = cupsGetOption("hardware-copies", num_options,
+			   options)) != NULL)
+    hw_copies = is_true(val);
+  else
+    hw_copies = (data->final_content_type &&
+		 (strcasestr(data->final_content_type, "/pdf") ||
+		  strcasestr(data->final_content_type, "/vnd.cups-pdf")));
+
+  if ((val = cupsGetOption("hardware-collate", num_options,
+			   options)) != NULL)
+    hw_collate = is_true(val);
+  else
+    hw_collate = (data->final_content_type &&
+		  (strcasestr(data->final_content_type, "/pdf") ||
+		   strcasestr(data->final_content_type, "/vnd.cups-pdf") ||
+		   strcasestr(data->final_content_type, "/pwg-raster") ||
+		   strcasestr(data->final_content_type, "/urf") ||
+		   strcasestr(data->final_content_type, "/PCLm")));
+
+  if ((val = cupsGetOption("Collate", num_options,
+			   options)) != NULL && is_true(val))
+    collate = true;
+  else if ((val = cupsGetOption("sheet-collate", num_options,
+				options)) != NULL)
+    collate = strcasecmp(val, "uncollated");
+  else if ((val = cupsGetOption("multiple-document-handling",
+				num_options, options)) != NULL ||
+	   (val = cfIPPAttrEnumValForPrinter(data->printer_attrs,
+					     data->job_attrs,
+					     "multiple-document-handling")) !=
+	   NULL)
+    collate = strcasecmp(val, "separate-documents-uncollated-copies");
+
+  // The printer can only be left collating if it is able to, otherwise
+  // the copies have to be collated in software
+  if (filter_options->copies > 1 && hw_copies && (hw_collate || !collate))
+  {
+    device_copies = filter_options->copies;
+    device_collate = collate;
+  }
+
+  if (log) log(ld, CF_LOGLEVEL_DEBUG,
+	       "cfFilterPDFToPDF: copies: %d, device copies: %d, device collate: %s",
+	       filter_options->copies, device_copies,
+	       device_collate ? "true" : "false");
+
   // CUPS passes the job title and user as argv[3] and argv[2], not as
   // "job-name" and "job-originating-user-name" options, so use them for the
   // banner unless the options are present.
   if (data->job_title && data->job_title[0] &&
-      !cupsGetOption("job-name", data->num_options, data->options))
+      !cupsGetOption("job-name", num_options, options))
     snprintf(filter_options->job_name, sizeof(filter_options->job_name),
 	     "%s", data->job_title);
   if (data->job_user && data->job_user[0] &&
-      !cupsGetOption("job-originating-user-name", data->num_options,
-		     data->options))
+      !cupsGetOption("job-originating-user-name", num_options,
+		     options))
     snprintf(filter_options->job_originating_user_name,
 	     sizeof(filter_options->job_originating_user_name), "%s",
 	     data->job_user);
@@ -3224,7 +3925,7 @@ cfFilterPDFToPDF(int inputfd,       // I - Input file descriptor
   {
     filter_options->pagesize_requested =
         (cfGetPageDimensions(data->printer_attrs, data->job_attrs,
-                             data->num_options, data->options, NULL, 0,
+                             num_options, options, NULL, 0,
                              &filter_options->page_width_pt,
                              &filter_options->page_height_pt,
                              &filter_options->page_left_pt,
@@ -3238,6 +3939,16 @@ cfFilterPDFToPDF(int inputfd,       // I - Input file descriptor
                                  &filter_options->page_bottom_pt,
                                  &filter_options->page_right_pt,
                                  &filter_options->page_top_pt, log, ld);
+
+    // Margins can also come on their own, not only inside "media-col"
+    if ((val = cupsGetOption("media-left-margin", num_options, options)) != NULL)
+      filter_options->page_left_pt = atof(val) * 72.0 / 2540.0;
+    if ((val = cupsGetOption("media-bottom-margin", num_options, options)) != NULL)
+      filter_options->page_bottom_pt = atof(val) * 72.0 / 2540.0;
+    if ((val = cupsGetOption("media-right-margin", num_options, options)) != NULL)
+      filter_options->page_right_pt = atof(val) * 72.0 / 2540.0;
+    if ((val = cupsGetOption("media-top-margin", num_options, options)) != NULL)
+      filter_options->page_top_pt = atof(val) * 72.0 / 2540.0;
   }
 
   if (!data->printer_attrs && !filter_options->pagesize_requested &&
@@ -3249,11 +3960,15 @@ cfFilterPDFToPDF(int inputfd,       // I - Input file descriptor
            filter_options->number_up > 1)
     filter_options->pagesize_requested = true;
 
-  char temp_filename[] = "/tmp/tempfileXXXXXX";
-  int temp_fd = mkstemp(temp_filename);
+  char temp_filename[1024];
+  int temp_fd = cupsCreateTempFd(NULL, NULL, temp_filename,
+				 sizeof(temp_filename));
   if (temp_fd == -1)
   {
-    if (log) log(ld, CF_LOGLEVEL_ERROR, "tempfilename wasn't created");
+    if (log) log(ld, CF_LOGLEVEL_ERROR,
+		 "cfFilterPDFToPDF: Unable to create temporary file: %s",
+		 strerror(errno));
+    cupsFreeOptions(num_options, options);
     return 1;
   }
 
@@ -3264,6 +3979,7 @@ cfFilterPDFToPDF(int inputfd,       // I - Input file descriptor
       close(temp_fd);
       close(inputfd);
       unlink(temp_filename);
+      cupsFreeOptions(num_options, options);
       return 1;
   }
   if (copy_fd_to_tempfile(inputfd, inputfp) == -1) {
@@ -3271,6 +3987,7 @@ cfFilterPDFToPDF(int inputfd,       // I - Input file descriptor
         fclose(inputfp);
         close(inputfd);
         unlink(temp_filename); // Clean up temporary file
+        cupsFreeOptions(num_options, options);
         return 1;
     }
 
@@ -3280,10 +3997,11 @@ cfFilterPDFToPDF(int inputfd,       // I - Input file descriptor
   file.format = "application/pdf";
   file.pdf_filename = temp_filename;
 
-  if (!prepare_documents(1, &file, filter_options, sheet_back, pdf_file, sizeof(pdf_file), output_type, &pdf_pages, !strcasecmp(output_type, "application/pdf"), data))
+  if (!prepare_documents(1, &file, filter_options, pdf_file, sizeof(pdf_file), output_type, &pdf_pages, device_copies == 1, num_options, options, data))
   {
     // Unable to prepare documents, exit...
-    cfFilterOptionsDelete(filter_options);
+    _cfFilterOptionsDelete(filter_options);
+    cupsFreeOptions(num_options, options);
     return (1);
   }
 
@@ -3292,40 +4010,12 @@ fclose(inputfp); // Ensure the FILE* is closed
 close(temp_fd);  // Close the underlying file descriptor
 unlink(temp_filename); // Remove the initial temporary file
 
-// ...
+  ret = write_output(pdf_file, outputfd, device_copies, device_collate,
+		     log, ld);
+  unlink(pdf_file);
+  _cfFilterOptionsDelete(filter_options);
+  cupsFreeOptions(num_options, options);
 
-// Copy the generated PDF to outputfd
-int tempfd = open(pdf_file, O_RDONLY);
-if (tempfd < 0) {
-    perror("open tempfile for reading");
-    return 1; // Error
-}
-
-char buffer[8192];
-ssize_t bytes_read, bytes_written, total_written;
-
-while ((bytes_read = read(tempfd, buffer, sizeof(buffer))) > 0) {
-    total_written = 0;
-    while (total_written < bytes_read) {
-        bytes_written = write(outputfd, buffer + total_written, bytes_read - total_written);
-        if (bytes_written < 0) {
-            perror("write");
-            close(tempfd);
-            return 1;
-        }
-        total_written += bytes_written;
-    }
-}
-
-if (bytes_read < 0) {
-    perror("read");
-    close(tempfd);
-    return 1;
-}
-
-close(tempfd);
-unlink(pdf_file); // Remove the generated PDF temp file
-
-return 0; // Success
+  return (ret);
 }
 // }}}

@@ -570,14 +570,17 @@ cfIEEE1284GetValues(
       if (ptr < (value + sizeof(value) - 1))
         *ptr++ = *device_id;
 
-    if (!*device_id)
-      break;
-
     while (ptr > value && isspace(ptr[-1]))
       ptr --;
 
     *ptr = '\0';
-    device_id ++;
+
+    //
+    // The ';' after the last value is optional...
+    //
+
+    if (*device_id)
+      device_id ++;
 
     if (!key[0] || !value[0])
       continue;
@@ -616,7 +619,16 @@ move_right_part(
   if (num_chars > 0)
   {
     if (bytes_to_be_moved + num_chars > buf_space_available)
+    {
+      // No room left to shift by num_chars without overflowing the
+      // buffer -- clamp to 0 rather than letting this go negative. A
+      // negative byte count passed to memmove()'s size_t parameter
+      // wraps around to a huge value, turning a near-full buffer into
+      // an out-of-bounds write far past its end.
       bytes_to_be_moved = buf_space_available - num_chars;
+      if (bytes_to_be_moved < 0)
+        bytes_to_be_moved = 0;
+    }
     memmove(start_pos + num_chars, start_pos, bytes_to_be_moved);
   }
   else
@@ -799,15 +811,13 @@ cfIEEE1284NormalizeMakeModel(
       bufptr ++;
     }
     while (bufptr > buffer && isspace(*(bufptr - 1))) bufptr --;
-    if (bufptr == buffer)
-    {
-      if (buffer)
-	*buffer = '\0';
 
-      return (NULL);
-    }
+    //
+    // Some label printers report a blank MFG. Start the model at the
+    // beginning of the buffer then. Add no separator.
+    //
 
-    if (bufptr < buffer + bufsize - 1)
+    if (bufptr > buffer && bufptr < buffer + bufsize - 1)
     {
       *bufptr = ' ';
       makeptr ++;
@@ -1007,19 +1017,19 @@ cfIEEE1284NormalizeMakeModel(
 	//
 
 	else if (strlen(buffer) >= 15 &&
-		 strncasecmp(buffer, "konica minolta", 14) &&
+		 !strncasecmp(buffer, "konica minolta", 14) &&
 		 isspace(buffer[14]))
 	  modelptr = buffer + 15;
 	else if (strlen(buffer) >= 11 &&
-		 strncasecmp(buffer, "fuji xerox", 10) &&
+		 !strncasecmp(buffer, "fuji xerox", 10) &&
 		 isspace(buffer[10]))
 	  modelptr = buffer + 11;
 	else if (strlen(buffer) >= 22 &&
-		 strncasecmp(buffer, "lexmark international", 21) &&
+		 !strncasecmp(buffer, "lexmark international", 21) &&
 		 isspace(buffer[21]))
 	  modelptr = buffer + 22;
 	else if (strlen(buffer) >= 13 &&
-		 strncasecmp(buffer, "kyocera mita", 12) &&
+		 !strncasecmp(buffer, "kyocera mita", 12) &&
 		 isspace(buffer[12]))
 	  modelptr = buffer + 13;
 
@@ -1368,13 +1378,20 @@ cfIEEE1284NormalizeMakeModel(
     }
     // Correct component start pointers
     if (modelptr && modelptr >= bufptr)
-      modelptr += rightsidemoved;
+    {
+        if (rightsidemoved < 0 &&
+            modelptr - buffer < -rightsidemoved)
+            modelptr = buffer;
+        else
+            modelptr += rightsidemoved;
+    }
     if (extraptr && extraptr >= bufptr)
       extraptr += rightsidemoved;
     // Advance to next character
     bufptr += (rightsidemoved > 0 ? rightsidemoved :
 	       (rightsidemoved < 0 ? 0 : 1));
   }
+
   // Remove separator at the end of the string
   if (bufptr > buffer && *(bufptr - 1) == sepchr)
     *(bufptr - 1) = '\0'; 

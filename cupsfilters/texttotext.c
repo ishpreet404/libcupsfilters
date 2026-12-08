@@ -39,14 +39,14 @@
 // Type definitions
 //
 
-typedef enum overlong_line_e    // How to treat overlong lines
+typedef enum overlong_line_e    // How to treat overlong lines @private@
 {
   TRUNCATE = 0,     // Truncate lines to the page width
   WORDWRAP = 1,     // Wrap lines at word boundaries
   WRAPATWIDTH = 2     // Wrap lines at the page width
-} overlong_line_t;
+} overlong_line_t;			// @private@
 
-typedef enum newline_char_e     // Character to send at end of line
+typedef enum newline_char_e     // Character to send at end of line @private@
 {
   LF = 0,       // Line Feed
   CR = 1,       // Carriage Return
@@ -120,7 +120,7 @@ cfFilterTextToText(int inputfd,         // I - File descriptor input stream
   cups_array_t  *page_array = NULL;     // Array to hold the output pages
 					// for collated copies and reverse
 					// output order
-  iconv_t       cd;                     // Conversion descriptor, describes
+  iconv_t       cd = (iconv_t) -1;      // Conversion descriptor, describes
 					// between which encodings iconv
 					// should convert
   char          outbuf[4096];           // Output buffer for iconv
@@ -802,7 +802,14 @@ cfFilterTextToText(int inputfd,         // I - File descriptor input stream
   page_size = ((num_columns + 2) * num_lines + 2) * 4;
 
   // Allocate output page buffer
-  out_page = calloc(page_size, sizeof(char));
+  if ((out_page = calloc(page_size, sizeof(char))) == NULL)
+  {
+    if (log) log(ld, CF_LOGLEVEL_ERROR,
+		 "cfFilterTextToText: Unable to allocate memory for "
+		 "output page buffer");
+    exit_status = 1;
+    goto error;
+  }
 
   // Set conversion mode of iconv
   cd = iconv_open(encoding, "UTF-8");
@@ -934,13 +941,13 @@ cfFilterTextToText(int inputfd,         // I - File descriptor input stream
 	    if (*procptr > ' ')
 	    {
 	      *destptr = '\0';
-	      for (p = destptr - 1, i = column - 1; *p != ' ' && i >= 0;
+	      for (p = destptr - 1, i = column - 1; i >= 0 && *p != ' ';
 		   p --, i--);
 	      if (i >= 0 && i < column - 1)
 	      {
 		wrapped_word = strdup(p + 1);
-		for (; *p == ' ' && i >= 0; p --, i--);
-		if (*p != ' ' && i >= 0)
+		for (; i >= 0 && *p == ' '; p --, i--);
+		if (i >= 0 && *p != ' ')
 		  destptr = p + 1;
 		else
 		{

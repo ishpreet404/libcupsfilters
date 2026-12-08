@@ -475,13 +475,13 @@ static char *code_keywords[] =	// List of known C/C++ keywords...
 // Types...
 //
 
-typedef struct			// **** Character/attribute structure... ****
+typedef struct			// **** Character/attribute structure... **** @private@
 {
   unsigned short ch,		// Character
 		attr;		// Any attributes
 } lchar_t;
 
-typedef struct texttopdf_doc_s          // *** Document data for texttopdf filter ***
+typedef struct texttopdf_doc_s          // *** Document data for texttopdf filter *** @private@
 {
   int		NumFonts;	// Number of fonts to use
   _cf_fontembed_emb_params_t *Fonts[256][4]; // Fonts to use
@@ -530,6 +530,7 @@ typedef struct texttopdf_doc_s          // *** Document data for texttopdf filte
 //
 
 static _cf_fontembed_emb_params_t *font_load(const char *font, int fontwidth,
+					     int start, int end,
 					     cf_logfunc_t log, void *ld);
 static _cf_fontembed_emb_params_t *font_std(const char *name);
 static int	compare_keywords(const void *k1, const void *k2);
@@ -821,6 +822,19 @@ cfFilterTextToPDF(int inputfd,  	// I - File descriptor input stream
     doc.PageTop = doc.PageLength - doc.PageTop;
     doc.PageRight = doc.PageWidth - doc.PageRight;
   }
+
+  if ((val = cupsGetOption("page-left",
+			   data->num_options, data->options)) != NULL)
+    doc.PageLeft = (float)atof(val);
+  if ((val = cupsGetOption("page-right",
+			   data->num_options, data->options)) != NULL)
+    doc.PageRight = doc.PageWidth - (float)atof(val);
+  if ((val = cupsGetOption("page-bottom",
+			   data->num_options, data->options)) != NULL)
+    doc.PageBottom = (float)atof(val);
+  if ((val = cupsGetOption("page-top",
+			   data->num_options, data->options)) != NULL)
+    doc.PageTop = doc.PageLength - (float)atof(val);
 
   //
   // Process command-line options and write the prolog...
@@ -1564,10 +1578,12 @@ cfFilterTextToPDF(int inputfd,  	// I - File descriptor input stream
 static _cf_fontembed_emb_params_t *
 font_load(const char *font,
 	  int fontwidth,
+	  int start,		// I - First code point the font is used for
+	  int end,		// I - Last code point the font is used for
 	  cf_logfunc_t log,
 	  void *ld)
 {
-  _cf_fontembed_otf_file_t *otf;
+  _cf_fontembed_otf_file_t *otf = NULL;
 
   FcPattern *pattern;
   FcFontSet *candidates;
@@ -1578,7 +1594,7 @@ font_load(const char *font,
   if ((font[0] == '/') || (font[0] == '.'))
   {
     candidates = NULL;
-    fontname = (FcChar8 *)strdup(font);
+    otf = _cfFontEmbedOTFLoad(font);
   }
   else
   {
@@ -1593,51 +1609,150 @@ font_load(const char *font,
 
     if (candidates)
     {
-      // In the list of fonts returned by FcFontSort()
-      // find the first one that is both in TrueType format and monospaced
+      FcCharSet  *wanted;		// Code points this font is used for
+      const char *fallback = NULL;	// Format of first usable candidate
+      int	 fallback_i = -1;	// Index of first usable candidate
+      int	 c;
+
+      //
+      // Build the set of code points this font is supposed to render, so
+      // that we can skip candidates which have no glyph for any of them.
+      // A symbol-only font (e.g. PowerlineSymbols, which some packages
+      // alias to "monospace") would otherwise get embedded and every
+      // character would print as .notdef (Issue #224).
+      //
+
+      if (start < 0)
+	start = 0;
+      if (end > 0x10FFFF)
+	end = 0x10FFFF;
+
+      wanted = FcCharSetCreate();
+      for (c = start; wanted && c <= end; c ++)
+	FcCharSetAddChar(wanted, (FcChar32)c);
+
+      // In the list of fonts returned by FcFontSort() find the first one
+      // that is an embeddable TrueType or CFF outline font with glyphs
+      // for the range (skipping color/bitmap fonts that lack glyf/CFF).
       for (i = 0; i < candidates->nfont; i ++)
       {
-	FcChar8 *fontformat = NULL; // TODO? or just try?
-	int spacing = 0; // sane default, as FC_MONO == 100
-	FcPatternGetString(candidates->fonts[i], FC_FONTFORMAT, 0, &fontformat);
-	FcPatternGetInteger(candidates->fonts[i], FC_SPACING, 0, &spacing);
+	FcChar8   *fontformat = NULL;
+	FcCharSet *fontcs = NULL;
+	FcBool     color = FcFalse, outline = FcTrue;
+	const char *fmt;
 
-	if (fontformat) 
+	if (FcPatternGetBool(candidates->fonts[i], FC_COLOR, 0,
+			     &color) == FcResultMatch && color)
+	  continue;
+	if (FcPatternGetBool(candidates->fonts[i], FC_OUTLINE, 0,
+			     &outline) == FcResultMatch && !outline)
+	  continue;
+
+	FcPatternGetString(candidates->fonts[i], FC_FONTFORMAT, 0, &fontformat);
+	if (!fontformat)
+	  continue;
+
+	if (strcmp((const char *)fontformat, "TrueType") == 0)
+	  fmt = "%{file|cescape}/%{index}";
+	else if (strcmp((const char *)fontformat, "CFF") == 0)
+	  fmt = "%{file|cescape}"; // TTC only possible with non-cff glyphs!
+	else
+	  continue;
+
+	if (!wanted ||
+	    (FcPatternGetCharSet(candidates->fonts[i], FC_CHARSET, 0,
+				 &fontcs) == FcResultMatch &&
+	     FcCharSetIntersectCount(fontcs, wanted) > 0))
 	{
-	  // check for monospace or double width fonts
-	  if (strcmp((const char *)fontformat, "TrueType") == 0)
+	  fontname = FcPatternFormat(candidates->fonts[i],
+				     (const FcChar8 *)fmt);
+	  if (!fontname)
+	    continue;
+	  otf = _cfFontEmbedOTFLoad((const char *)fontname);
+	  free(fontname);
+	  fontname = NULL;
+	  if (!otf)
+	    continue;
+
+	  if (fallback_i >= 0 && i != fallback_i && log)
 	  {
-	    fontname =
-	      FcPatternFormat(candidates->fonts[i],
-			      (const FcChar8 *)"%{file|cescape}/%{index}");
-	    break;
+	    FcChar8 *skipped =
+	      FcPatternFormat(candidates->fonts[fallback_i],
+			      (const FcChar8 *)"%{family[0]}");
+	    log(ld, CF_LOGLEVEL_DEBUG,
+		"cfFilterTextToPDF: Font \"%s\" has no glyphs for U+%04X-U+%04X, "
+		"skipping it for \"%s\"", skipped ? (char *)skipped : "?",
+		start, end, font);
+	    free(skipped);
 	  }
+	  break;
+	}
+	else if (fallback_i < 0)
+	{
+	  fallback_i = i;
+	  fallback = fmt;
+	}
+      }
+
+      if (!otf && fallback_i >= 0)
+      {
+	// No covering candidate loaded; try non-covering fallback candidates
+	for (i = fallback_i; i < candidates->nfont; i ++)
+	{
+	  FcChar8 *fontformat = NULL;
+	  FcBool   color = FcFalse, outline = FcTrue;
+	  const char *fmt;
+
+	  if (FcPatternGetBool(candidates->fonts[i], FC_COLOR, 0,
+			       &color) == FcResultMatch && color)
+	    continue;
+	  if (FcPatternGetBool(candidates->fonts[i], FC_OUTLINE, 0,
+			       &outline) == FcResultMatch && !outline)
+	    continue;
+
+	  FcPatternGetString(candidates->fonts[i], FC_FONTFORMAT, 0, &fontformat);
+	  if (!fontformat)
+	    continue;
+
+	  if (strcmp((const char *)fontformat, "TrueType") == 0)
+	    fmt = "%{file|cescape}/%{index}";
 	  else if (strcmp((const char *)fontformat, "CFF") == 0)
+	    fmt = "%{file|cescape}";
+	  else
+	    continue;
+
+	  fontname = FcPatternFormat(candidates->fonts[i],
+				     (const FcChar8 *)fmt);
+	  if (!fontname)
+	    continue;
+	  otf = _cfFontEmbedOTFLoad((const char *)fontname);
+	  free(fontname);
+	  fontname = NULL;
+	  if (otf)
 	  {
-	    fontname =
-	      FcPatternFormat (candidates->fonts[i],
-			       (const FcChar8 *)"%{file|cescape}");
-	                          // TTC only possible with non-cff glyphs!
+	    if (log)
+	      log(ld, CF_LOGLEVEL_WARN,
+		  "cfFilterTextToPDF: No font for \"%s\" has glyphs for "
+		  "U+%04X-U+%04X, using the best match anyway", font, start, end);
 	    break;
 	  }
 	}
+	(void)fallback;
       }
+
+      if (wanted)
+	FcCharSetDestroy(wanted);
       FcFontSetDestroy (candidates);
     }
   }
 
-  if (!fontname)
+  if (!otf)
   {
     // TODO: try /usr/share/fonts/*/*/%s.ttf
     if(log) log(ld, CF_LOGLEVEL_ERROR,
 		"cfFilterTextToPDF: No viable font found.");
     return (NULL);
   }
-
-  otf = _cfFontEmbedOTFLoad((const char *)fontname);
-  free(fontname);
-  if (!otf)
-    return (NULL);
 
   _cf_fontembed_fontfile_t *ff = _cfFontEmbedFontFileOpenSFNT(otf);
   DEBUG_assert(ff);
@@ -2203,7 +2318,8 @@ write_prolog(const char *title,		// I - Title of job
             if (k == num_fonts) // not found
 	    {
 	      fonts[num_fonts] = doc->Fonts[doc->NumFonts][i] =
-		font_load(valptr, doc->Widths[doc->NumFonts], log, ld);
+		font_load(valptr, doc->Widths[doc->NumFonts], start, end,
+			  log, ld);
               if (!fonts[num_fonts]) // font missing/corrupt, replace by first
 	      {
                 if(log) log(ld, CF_LOGLEVEL_WARN,
@@ -2283,9 +2399,21 @@ write_prolog(const char *title,		// I - Title of job
 
   if (doc->NumFonts == 0)
   {
-    if (log) log(ld, CF_LOGLEVEL_ERROR,
-		 "cfFilterTextToPDF:No usable font available");
-    return (1);
+    if (log) log(ld, CF_LOGLEVEL_WARN,
+		 "cfFilterTextToPDF: No embeddable font available, falling back to standard Courier");
+    doc->UTF8 = 0;
+    doc->NumFonts = 1;
+    doc->Fonts[0][ATTR_NORMAL]     = font_std("Courier");
+    doc->Fonts[0][ATTR_BOLD]       = font_std("Courier-Bold");
+    doc->Fonts[0][ATTR_ITALIC]     = font_std("Courier-Oblique");
+    doc->Fonts[0][ATTR_BOLDITALIC] = font_std("Courier-BoldOblique");
+    doc->Widths[0]     = 1;
+    doc->Directions[0] = 1;
+    for (i = 32; i < 127; i ++)
+    {
+      doc->Chars[i] = i;
+      doc->Codes[i] = 0;
+    }
   }
 
   doc->FontScaleX = 120.0 / (doc->CharsPerInch);
@@ -2440,6 +2568,8 @@ static lchar_t
   const unsigned char	*utf8;	// UTF8 text
   lchar_t *ret,*out;
 
+  if (!buf)
+    return (NULL);
 
   // This is enough, utf8 chars will only require less space
   out = ret = malloc((strlen(buf) + 1) * sizeof(lchar_t));
@@ -2451,7 +2581,7 @@ static lchar_t
 
     if (*utf8 < 0xc0 || !(doc->UTF8))
       out->ch = *utf8 ++;
-    else if ((*utf8 & 0xe0) == 0xc0)
+    else if ((*utf8 & 0xe0) == 0xc0 && (utf8[1] & 0xc0) == 0x80)
     {
       //
       // Two byte character...
@@ -2460,7 +2590,8 @@ static lchar_t
       out->ch = ((utf8[0] & 0x1f) << 6) | (utf8[1] & 0x3f);
       utf8 += 2;
     }
-    else
+    else if ((*utf8 & 0xe0) != 0xc0 && (utf8[1] & 0xc0) == 0x80 &&
+             (utf8[2] & 0xc0) == 0x80)
     {
       //
       // Three byte character...
@@ -2469,6 +2600,16 @@ static lchar_t
       out->ch = ((((utf8[0] & 0x1f) << 6) | (utf8[1] & 0x3f)) << 6) |
                 (utf8[2] & 0x3f);
       utf8 += 3;
+    }
+    else
+    {
+      //
+      // Invalid or truncated character, don't read past the end of the
+      // string...
+      //
+
+      out->ch = '?';
+      utf8 ++;
     }
 
     out++;
@@ -2567,6 +2708,8 @@ write_font_str(float x,
   static char		*names[] =	// Font names
 				{ "FN","FB","FI","FBI" };
 
+  if (!str)
+    return;
 
   if (len == -1)
     for (len = 0; str[len].ch; len++);
@@ -2656,6 +2799,8 @@ string_width_x(lchar_t *str,
 {
   int len;
 
+  if (!str)
+    return (0.0f);
 
   for (len = 0; str[len].ch; len ++);
 

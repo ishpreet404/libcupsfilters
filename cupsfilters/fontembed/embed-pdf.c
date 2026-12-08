@@ -376,7 +376,7 @@ __cfFontEmbedEmbPDFFWCIDWidths(const _cf_fontembed_bit_set_t glyphs,
             size -= 4;
             *rlen = in_region - 4;
           }
-          in_region -= 4; // start range region instead
+          in_region = -4; // start range region instead
           rlen = &ret->warray[size++];
           ret->warray[size ++] = iA - 4;
           ret->warray[size ++] = w;
@@ -497,7 +497,7 @@ _cfFontEmbedEmbPDFSimpleFontDescr(_cf_fontembed_emb_params_t *emb,
   len = snprintf(pos, size,
 		 "<</Type /FontDescriptor\n"
 		 "  /FontName /%s\n" // TODO? handle quoting in struct?
-		 "  /Flags %d\n"
+		 "  /Flags %u\n"
 		 "  /ItalicAngle %d\n",
 		 emb_pdf_escape_name(fdes->fontname, -1),
 		 fdes->flags,

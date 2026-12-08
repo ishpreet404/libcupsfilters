@@ -15,17 +15,21 @@ doc_DATA = \
 	NOTICE \
 	README.md \
 	DEVELOPING.md \
-	CONTRIBUTING.md
+	CONTRIBUTING.md \
+	doc/libcupsfilters.html
 
 EXTRA_DIST = \
 	$(doc_DATA) \
 	autogen.sh \
+	dependency-versions \
 	config.rpath \
 	libcupsfilters.pc.in
 
 EXTRA_DIST += \
 	cupsfilters/test-pclm-overflow.sh \
+	cupsfilters/test-imagetoraster-row-size.sh \
 	cupsfilters/test-pwgtopdf-bit-row.sh \
+	cupsfilters/test-pdftoraster-1bit-polarity.sh \
 	data/makePDFfromPS.sh \
 	data/classified.ps \
 	data/confidential.ps \
@@ -94,15 +98,41 @@ lib_LTLIBRARIES = libcupsfilters.la
 check_SCRIPTS = \
 	cupsfilters/testfilters.sh \
 	cupsfilters/test-pclm-overflow.sh \
+	cupsfilters/test-imagetoraster-row-size.sh \
 	cupsfilters/test-pwgtopdf-bit-row.sh \
 	cupsfilters/test-pdftoraster-copy-height.sh \
+	cupsfilters/test-pdftoraster-1bit-polarity.sh \
 	cupsfilters/test-pdftopdf-inherited-mediabox.sh \
 	cupsfilters/test-pdftopdf-no-appearance.sh \
 	cupsfilters/test-image-jpeg-no-app-marker.sh \
 	cupsfilters/test-pdftopdf-print-scaling-none.sh \
+	cupsfilters/test-pdftopdf-print-scaling-none-landscape.sh \
+	cupsfilters/test-pdftopdf-print-scaling-auto.sh \
+	cupsfilters/test-pdftopdf-requested-pagesize.sh \
 	cupsfilters/test-pdftopdf-job-sheets.sh \
+	cupsfilters/test-pdftopdf-copies.sh \
+	cupsfilters/test-pdftopdf-number-up.sh \
+	cupsfilters/test-pdftopdf-duplex-backside.sh \
+	cupsfilters/test-pdftopdf-duplex-blank-page.sh \
+	cupsfilters/test-pdftopdf-single-document-new-sheet.sh \
+	cupsfilters/test-pdftopdf-page-ranges-open.sh \
+	cupsfilters/test-pdftopdf-media-margins.sh \
+	cupsfilters/test-pdftopdf-landscape-centered.sh \
+	cupsfilters/test-pdftopdf-rotate-upright.sh \
+	cupsfilters/test-pdftopdf-mirror-print.sh \
+	cupsfilters/test-pdftopdf-booklet-order.sh \
+	cupsfilters/test-pdftopdf-scaling-options.sh \
+	cupsfilters/test-pdftopdf-page-label.sh \
+	cupsfilters/test-pdftopdf-orientation.sh \
+	cupsfilters/test-pdftopdf-input-page-ranges.sh \
+	cupsfilters/test-pdftopdf-form-many-pages.sh \
+	cupsfilters/test-pdftopdf-split-content-streams.sh \
 	cupsfilters/test-bannertopdf-unicode.sh \
-	cupsfilters/test-ghostscript-ocr.sh
+	cupsfilters/test-bannertopdf-template-security.sh \
+	cupsfilters/test-texttopdf-font-coverage.sh \
+	cupsfilters/test-texttopdf-invalid-utf8-title.sh \
+	cupsfilters/test-ghostscript-ocr.sh \
+	cupsfilters/test-image-tiff-scanline.sh
 
 check_PROGRAMS = \
 	testcmyk \
@@ -114,8 +144,15 @@ check_PROGRAMS = \
 	testpdf2 \
 	test-analyze \
 	test-pdf \
+	test-pdf-widths \
 	test-ps \
 	test-ieee1284-normalize \
+	test-raster-color-mode \
+	test-ipp-media-sizes \
+	test-filter-allocation \
+	test-pclmtoraster-stream-errors \
+	test-pdftopdf-printer-defaults \
+	test-pdftopdf-null-value \
 	testfilters
 
 TESTS = \
@@ -124,19 +161,52 @@ TESTS = \
 	testpdf2 \
 	test-analyze \
 	test-pdf \
+	test-pdf-widths \
 	test-ps \
 	test-ieee1284-normalize \
+	test-raster-color-mode \
+	test-ipp-media-sizes \
+	test-filter-allocation \
+	test-pclmtoraster-stream-errors \
+	test-pdftopdf-printer-defaults \
+	test-pdftopdf-null-value \
 	cupsfilters/testfilters.sh \
 	cupsfilters/test-pclm-overflow.sh \
+	cupsfilters/test-imagetoraster-row-size.sh \
 	cupsfilters/test-pwgtopdf-bit-row.sh \
 	cupsfilters/test-pdftoraster-copy-height.sh \
+	cupsfilters/test-pdftoraster-1bit-polarity.sh \
 	cupsfilters/test-pdftopdf-inherited-mediabox.sh \
 	cupsfilters/test-pdftopdf-no-appearance.sh \
 	cupsfilters/test-image-jpeg-no-app-marker.sh \
 	cupsfilters/test-pdftopdf-print-scaling-none.sh \
+	cupsfilters/test-pdftopdf-print-scaling-none-landscape.sh \
+	cupsfilters/test-pdftopdf-print-scaling-auto.sh \
+	cupsfilters/test-pdftopdf-requested-pagesize.sh \
 	cupsfilters/test-pdftopdf-job-sheets.sh \
+	cupsfilters/test-pdftopdf-copies.sh \
+	cupsfilters/test-pdftopdf-number-up.sh \
+	cupsfilters/test-pdftopdf-duplex-backside.sh \
+	cupsfilters/test-pdftopdf-duplex-blank-page.sh \
+	cupsfilters/test-pdftopdf-single-document-new-sheet.sh \
+	cupsfilters/test-pdftopdf-page-ranges-open.sh \
+	cupsfilters/test-pdftopdf-media-margins.sh \
+	cupsfilters/test-pdftopdf-landscape-centered.sh \
+	cupsfilters/test-pdftopdf-rotate-upright.sh \
+	cupsfilters/test-pdftopdf-mirror-print.sh \
+	cupsfilters/test-pdftopdf-booklet-order.sh \
+	cupsfilters/test-pdftopdf-scaling-options.sh \
+	cupsfilters/test-pdftopdf-page-label.sh \
+	cupsfilters/test-pdftopdf-orientation.sh \
+	cupsfilters/test-pdftopdf-input-page-ranges.sh \
+	cupsfilters/test-pdftopdf-form-many-pages.sh \
+	cupsfilters/test-pdftopdf-split-content-streams.sh \
 	cupsfilters/test-bannertopdf-unicode.sh \
-	cupsfilters/test-ghostscript-ocr.sh
+	cupsfilters/test-bannertopdf-template-security.sh \
+	cupsfilters/test-texttopdf-font-coverage.sh \
+	cupsfilters/test-texttopdf-invalid-utf8-title.sh \
+	cupsfilters/test-ghostscript-ocr.sh \
+	cupsfilters/test-image-tiff-scanline.sh
 
 #	testcmyk # fails as it opens some image.ppm which is nowerhe to be found.
 #	testimage # requires also some ppm file as argument
@@ -163,7 +233,6 @@ libcupsfilters_la_SOURCES = \
 	cupsfilters/cmyk.c \
 	cupsfilters/colord.c \
 	cupsfilters/colormanager.c \
-	cupsfilters/testfilters.c \
 	cupsfilters/debug.c \
 	cupsfilters/debug-internal.h \
 	cupsfilters/dither.c \
@@ -317,6 +386,64 @@ test_ieee1284_normalize_LDADD = \
 	libcupsfilters.la \
 	$(CUPS_LIBS)
 
+test_raster_color_mode_SOURCES = \
+	cupsfilters/test-raster-color-mode.c
+test_raster_color_mode_CFLAGS = \
+	-I$(srcdir)/cupsfilters/ \
+	$(CUPS_CFLAGS)
+test_raster_color_mode_LDADD = \
+	libcupsfilters.la \
+	$(CUPS_LIBS)
+
+test_ipp_media_sizes_SOURCES = \
+	cupsfilters/test-ipp-media-sizes.c
+test_ipp_media_sizes_CFLAGS = \
+	-I$(srcdir)/cupsfilters/ \
+	$(CUPS_CFLAGS)
+test_ipp_media_sizes_LDADD = \
+	libcupsfilters.la \
+	$(CUPS_LIBS)
+
+test_filter_allocation_SOURCES = \
+	cupsfilters/test-filter-allocation.c
+test_filter_allocation_CFLAGS = \
+	-I$(srcdir)/cupsfilters/ \
+	$(CUPS_CFLAGS)
+test_filter_allocation_LDADD = \
+	libcupsfilters.la \
+	$(CUPS_LIBS)
+
+test_pclmtoraster_stream_errors_SOURCES = \
+	cupsfilters/test-pclmtoraster-stream-errors.c
+test_pclmtoraster_stream_errors_CFLAGS = \
+	-D_GNU_SOURCE -I$(srcdir)/cupsfilters/ \
+	$(CUPS_CFLAGS)
+test_pclmtoraster_stream_errors_LDADD = \
+	libcupsfilters.la \
+	$(CUPS_LIBS)
+
+test_pdftopdf_printer_defaults_SOURCES = \
+	cupsfilters/test-pdftopdf-printer-defaults.c
+test_pdftopdf_printer_defaults_CFLAGS = \
+	-I$(srcdir)/cupsfilters/ \
+	$(LIBPDFIO_CFLAGS) \
+	$(CUPS_CFLAGS)
+test_pdftopdf_printer_defaults_LDADD = \
+	libcupsfilters.la \
+	$(LIBPDFIO_LIBS) \
+	$(CUPS_LIBS)
+
+test_pdftopdf_null_value_SOURCES = \
+	cupsfilters/test-pdftopdf-null-value.c
+test_pdftopdf_null_value_CFLAGS = \
+	-I$(srcdir)/cupsfilters/ \
+	$(LIBPDFIO_CFLAGS) \
+	$(CUPS_CFLAGS)
+test_pdftopdf_null_value_LDADD = \
+	libcupsfilters.la \
+	$(LIBPDFIO_LIBS) \
+	$(CUPS_LIBS)
+
 testpdf1_SOURCES = \
 	cupsfilters/testpdf1.c \
 	cupsfilters/fontembed-private.h
@@ -347,6 +474,10 @@ test_pdf_SOURCES = cupsfilters/fontembed/test-pdf.c
 test_pdf_LDADD = libcupsfilters.la $(CUPS_LIBS)
 test_pdf_CFLAGS = $(CUPS_CFLAGS)
 
+test_pdf_widths_SOURCES = cupsfilters/fontembed/test-pdf-widths.c
+test_pdf_widths_LDADD = libcupsfilters.la $(CUPS_LIBS)
+test_pdf_widths_CFLAGS = $(CUPS_CFLAGS)
+
 test_ps_SOURCES = cupsfilters/fontembed/test-ps.c
 test_ps_LDADD = libcupsfilters.la $(CUPS_LIBS)
 test_ps_CFLAGS = $(CUPS_CFLAGS)
@@ -365,7 +496,7 @@ testfilters_LDFLAGS = \
 	-D_GNU_SOURCE \
 	-L/usr/lib
 
-noinst_PROGRAMS = gen-lorem-text
+check_PROGRAMS += gen-lorem-text
 gen_lorem_text_SOURCES = cupsfilters/gen-lorem-text.c
 EXTRA_DIST += cupsfilters/gen-lorem-text.c
 # Built by cupsfilters/test-pdftoraster-copy-height.sh under AddressSanitizer
@@ -375,11 +506,28 @@ EXTRA_DIST += cupsfilters/test-pdftoraster-copy-height.c
 EXTRA_DIST += cupsfilters/test-pdftopdf-inherited-mediabox.c
 EXTRA_DIST += cupsfilters/test-pdftopdf-no-appearance.c
 EXTRA_DIST += cupsfilters/test-pdftopdf-print-scaling-none.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-print-scaling-auto.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-print-scaling-auto-mixed.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-requested-pagesize.c
 EXTRA_DIST += cupsfilters/test-pdftopdf-job-sheets.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-copies.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-number-up.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-duplex-backside.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-duplex-blank-page.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-single-document-new-sheet.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-landscape-centered.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-booklet-order.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-page-label.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-orientation.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-form-many-pages.c
+EXTRA_DIST += cupsfilters/test-pdftopdf-split-content-streams.c
 EXTRA_DIST += cupsfilters/test-bannertopdf-unicode.c
 EXTRA_DIST += cupsfilters/test-ghostscript-ocr.c
-# Generated deterministic lorem text for texttopdf tests
-BUILT_SOURCES = cupsfilters/test_files/test_text_lorem.txt
+EXTRA_DIST += cupsfilters/test-image-tiff-scanline.c
+# Generated deterministic lorem text for texttopdf tests.  Only needed by
+# "make check"; gen-lorem-text cannot be run on the build host when cross
+# compiling.
+check_DATA = cupsfilters/test_files/test_text_lorem.txt
 CLEANFILES   = cupsfilters/test_files/test_text_lorem.txt
 
 cupsfilters/test_files/test_text_lorem.txt: gen-lorem-text
@@ -394,12 +542,14 @@ EXTRA_DIST += \
 	cupsfilters/fontembed/README \
 	cupsfilters/test-filter-cases.txt \
 	cupsfilters/test_files/filled-2.pdf \
+	cupsfilters/test_files/gen-symbol-only-font.py \
 	cupsfilters/test_files/form_english.pdf \
 	cupsfilters/test_files/inherited_mediabox.pdf \
 	cupsfilters/test_files/jpeg-no-app-marker.jpg \
 	cupsfilters/test_files/link-annots-no-appearance.pdf \
 	cupsfilters/test_files/malformed.pdf \
 	cupsfilters/test_files/onepage-a4-adobe-rgb-8-150dpi.pwg \
+	cupsfilters/test_files/symbol-only.ttf \
 	cupsfilters/test_files/test_file_1pg.pdf \
 	cupsfilters/test_files/test_file_4pg.pdf \
 	cupsfilters/test_files/test_file_8pg.pdf \
@@ -530,3 +680,16 @@ test-autopkgtest-func: stage-ciroot
 
 .PHONY: stage-ciroot install-test-programs install-test-data \
 	test-autopkgtest test-autopkgtest-dev test-autopkgtest-func
+
+#
+# Create HTML documentation using codedoc (https://www.msweet.org/codedoc)...
+#
+
+apihelp:
+	@echo "Generating libcupsfilters API documentation..."
+	codedoc --title "libcupsfilters API" \
+		$(pkgfiltersinclude_DATA) \
+		$(filter %.c,$(libcupsfilters_la_SOURCES)) \
+		> $(srcdir)/doc/libcupsfilters.html
+
+.PHONY: apihelp

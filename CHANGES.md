@@ -1,26 +1,42 @@
 # CHANGES - OpenPrinting libcupsfilters v2.2.1 - 2026-08-11
 ## CHANGES IN V2.3b1 (TBA)
 
-- `cfFilterGhostscriptOCR()`: New filter function to turn scans
-  (raster-only PDF or PostScript from IPP Scan/Scanner Applications)
-  into searchable PDFs, using the `pdfocr8`/`pdfocr24` output devices
-  of Ghostscript (Tesseract OCR). Settings come from the new parameter
-  struct `cf_filter_ghostscript_ocr_params_t` or from the job options
-  `ocr-language`, `ocr-engine`, `ocr-pdfa`, `ocr-fallback`,
-  `ocr-resolution`, `ocr-tessdata-dir`. The Tesseract language data
-  is located automatically and passed to Ghostscript via
-  `TESSDATA_PREFIX`; if OCR is not possible or fails, a raster-only
-  PDF is produced instead (configurable).
+- `cfFilterGhostscript()`: New output format `CF_FILTER_OUT_FORMAT_PDF_OCR`
+  (searchable PDF), also selected by a `final_content_type` containing
+  "ocr", to turn scans (raster-only PDF or PostScript from IPP
+  Scan/Scanner Applications) into searchable PDFs, using the
+  `pdfocr8`/`pdfocr24` output devices of Ghostscript (Tesseract OCR).
+  Settings via the job options `ocr-language`, `ocr-engine`,
+  `ocr-fallback`, `ocr-resolution`, `ocr-tessdata-dir`.
+  The Tesseract language data is located automatically and passed to
+  Ghostscript via `TESSDATA_PREFIX`; if OCR is not possible or fails,
+  a raster-only PDF is produced instead (configurable).
   `cfFilterGhostscriptOCRAvailable()` checks in advance whether OCR
   output is possible.
-- `cfFilterGhostscript()`: New output format
-  `CF_FILTER_OUT_FORMAT_PDF_OCR` (searchable PDF), also selected by a
-  `final_content_type` containing "ocr".
 - `cfFilterUniversal()`: New output type `application/vnd.cups-pdf-ocr`
-  (searchable PDF via `cfFilterGhostscriptOCR()`) for all its input
-  formats.
+  (searchable PDF) for all its input formats.
 - CI test `test-ghostscript-ocr.sh` for the above.
-
+- `cfFilterPDFToPDF()`: Generate the copies in software only if the
+  printer does not make them itself (`hardware-copies`/`hardware-collate`
+  options from libppd, otherwise decided by the output format), and mark
+  the output with the `%%PDFTOPDFNumCopies` and `%%PDFTOPDFCollate`
+  comments again, so that the copies are not made twice and the
+  following filters know that the page options are already applied
+  (Issues #271, #231, #233).
+- CI test `test-pdftopdf-copies.sh` for the above.
+- `cfFilterPDFToPDF()`: Take the output order and the duplex mode from the
+  printer's defaults again if the job does not ask for them, as the
+  QPDF-based `pdftopdf` did: the output order from the default output bin
+  (`cfIPPReverseOutput()`), so that printers with a face-up output bin
+  print the pages in reverse order and the stack comes out in the right
+  order, and `sides` from `sides-default` (with a PPD, `*DefaultDuplex`),
+  so that documents and copies on queues defaulting to duplex are padded
+  to whole sheets.
+- `cfFilterPDFToPDF()`: Read the job IPP attributes together with the
+  job's options again (`cfJoinJobOptionsAndAttrs()`), as the QPDF-based
+  `pdftopdf` did, so that options supplied as job attributes are
+  applied, too.
+- CI test `test-pdftopdf-printer-defaults` for the above.
 
 ## CHANGES IN V2.2.1 (11th August 2026)
 

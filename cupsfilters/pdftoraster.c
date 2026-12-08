@@ -33,6 +33,7 @@
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 
 #include <pdfio.h>
 #include <pdfio-content.h>
@@ -73,9 +74,9 @@
 
 #define MAX_CHECK_COMMENT_LINES 20
 #define MAX_BYTES_PER_PIXEL 32
-extern int errno;
+extern int errno;	// @private@
 
-typedef struct cms_profile_s      // Color Management System profile structure
+typedef struct cms_profile_s      // Color Management System profile structure @private@
 {
   // for color profiles
   cmsHPROFILE colorProfile;               // color profile
@@ -90,6 +91,8 @@ typedef struct cms_profile_s      // Color Management System profile structure
 //
 // 'init_cms_profile_t()' - Initialize the CMS profile structure.
 //
+// @private@
+//
 
 void
 init_cms_profile_t(cms_profile_t *profile)	// I - profile structure to init
@@ -101,7 +104,7 @@ init_cms_profile_t(cms_profile_t *profile)	// I - profile structure to init
   profile->cm_disabled = 0;
 }
 
-typedef struct pdftoraster_doc_s    // PDF to Raster Document Structure
+typedef struct pdftoraster_doc_s    // PDF to Raster Document Structure @private@
 {
   char *input_filename;                // Input PDF file name
   int pwgraster;                        // Whether to output PWG Raster (1) or CUPS Raster (0)
@@ -133,7 +136,7 @@ typedef unsigned char *(*convert_cspace_func)(unsigned char *src,
                                               unsigned char *pixelBuf,
                                               unsigned int x,
                                               unsigned int y,
-                                              pdftoraster_doc_t* doc);
+                                              pdftoraster_doc_t* doc);	// @private@
 
 typedef unsigned char *(*convert_line_func)(unsigned char *src,
                                             unsigned char *dst,
@@ -142,9 +145,9 @@ typedef unsigned char *(*convert_line_func)(unsigned char *src,
                                             unsigned int pixels,
                                             unsigned int size,
                                             pdftoraster_doc_t* doc,
-                                            convert_cspace_func convertCSpace);
+                                            convert_cspace_func convertCSpace);	// @private@
 
-typedef struct pdf_conversion_function_s    // PDF Conversion Function Structure
+typedef struct pdf_conversion_function_s    // PDF Conversion Function Structure @private@
 {
   convert_cspace_func convertCSpace; // Function for conversion of colorspaces
   convert_line_func convertLineOdd;  // Function to modify raster data of a line
@@ -153,6 +156,8 @@ typedef struct pdf_conversion_function_s    // PDF Conversion Function Structure
 
 // 
 // 'init_pdftoraster_doc_t()' - Initialize the document structure.
+//
+// @private@
 //
 
 void
@@ -789,7 +794,7 @@ line_swap_bit(unsigned char *src,
   return (dst);
 }
 
-typedef struct func_table_s           // Function Table for Special Edge Cases
+typedef struct func_table_s           // Function Table for Special Edge Cases @private@
 {
   enum cups_cspace_e cspace;        // Colour Space
   unsigned int bitsPerPixel;        // Bits per Pixel
@@ -801,14 +806,18 @@ typedef struct func_table_s           // Function Table for Special Edge Cases
 } func_table_t; 
 
 // Function table for Special Edge Cases
+//
+// Input rows come from pdftoppm: PGM/PPM (255 = white) for 8-bit and PBM
+// for 1-bit, where a set bit is black.  So 1-bit K needs no inversion and
+// 1-bit W/SW does, the opposite of the 8-bit rows.
 static func_table_t specialCaseFuncs[] =
 {
   {CUPS_CSPACE_K, 8, 8, reverse_line, false, reverse_line_swap_byte, true},
-  {CUPS_CSPACE_K, 1, 1, reverse_line, false, reverse_line_swap_bit, true},
+  {CUPS_CSPACE_K, 1, 1, line_no_op, false, line_swap_bit, true},
   {CUPS_CSPACE_GOLD, 8, 8, reverse_line, false, reverse_line_swap_byte, true},
-  {CUPS_CSPACE_GOLD, 1, 1, reverse_line, false, reverse_line_swap_bit, true},
+  {CUPS_CSPACE_GOLD, 1, 1, line_no_op, false, line_swap_bit, true},
   {CUPS_CSPACE_SILVER, 8, 8, reverse_line, false, reverse_line_swap_byte, true},
-  {CUPS_CSPACE_SILVER, 1, 1, reverse_line, false, reverse_line_swap_bit, true},
+  {CUPS_CSPACE_SILVER, 1, 1, line_no_op, false, line_swap_bit, true},
   {CUPS_CSPACE_CMYK, 32, 8, rgb_to_cmyk_line, true, rgb_to_cmyk_line_swap,true},
   {CUPS_CSPACE_KCMY, 32, 8, rgb_to_kcmy_line, true, rgb_to_kcmy_line_swap,true},
   {CUPS_CSPACE_CMY, 24, 8, rgb_to_cmy_line, true, rgb_to_cmy_line_swap, true},
@@ -816,11 +825,11 @@ static func_table_t specialCaseFuncs[] =
   {CUPS_CSPACE_SRGB, 24, 8, line_no_op, false, line_swap_24, true},
   {CUPS_CSPACE_ADOBERGB, 24, 8, line_no_op, false, line_swap_24, true},
   {CUPS_CSPACE_W, 8, 8, line_no_op, false, line_swap_byte, true},
-  {CUPS_CSPACE_W, 1, 1, line_no_op, false, line_swap_bit, true},
+  {CUPS_CSPACE_W, 1, 1, reverse_line, false, reverse_line_swap_bit, true},
   {CUPS_CSPACE_SW, 8, 8, line_no_op, false, line_swap_byte, true},
-  {CUPS_CSPACE_SW, 1, 1, line_no_op, false, line_swap_bit, true},
+  {CUPS_CSPACE_SW, 1, 1, reverse_line, false, reverse_line_swap_bit, true},
   {CUPS_CSPACE_WHITE, 8, 8, line_no_op, false, line_swap_byte, true},
-  {CUPS_CSPACE_WHITE, 1, 1, line_no_op, false, line_swap_bit, true},
+  {CUPS_CSPACE_WHITE, 1, 1, reverse_line, false, reverse_line_swap_bit, true},
   {CUPS_CSPACE_RGB, 0, 0, NULL, false, NULL, false} // end mark
 };
 
@@ -1726,7 +1735,8 @@ copy_image_rows(cups_raster_t *raster,           // I - CUPS raster output
                 unsigned int copy_height,        // I - image rows to copy
                 unsigned int copy_width,         // I - width to copy
                 unsigned char *lineBuf,          // I - scratch line buffer
-                int bg_color)                    // I - background fill value
+                unsigned char *blank,            // I - scratch source row
+                unsigned char white)             // I - white source byte
 {
   unsigned char *dp;
   convert_line_func convertLine;
@@ -1744,27 +1754,24 @@ copy_image_rows(cups_raster_t *raster,           // I - CUPS raster output
       
       for (unsigned int h = doc->header.cupsHeight; h > 0; h--)
       {
-        if (h <= copy_height) 		// inside valid page/image area
-	{
-          if (doc->allocLineBuf)
-            memset(lineBuf, bg_color, doc->bytesPerLine);
-          for (unsigned int band = 0; band < doc->nbands; band ++)
-          {
-            dp = convertLine(bp, lineBuf, h - 1, plane + band,
-                             copy_width, 
-                             doc->bytesPerLine, doc, convert->convertCSpace);
-	    cupsRasterWritePixels(raster, dp, doc->bytesPerLine);
-	  }
-	  bp -= image_rowsize;
+        unsigned char *src = bp;
+
+        if (h > copy_height)		// Image shorter than page, thus whitespace
+        {
+          src = blank;
+          memset(blank, white, image_rowsize);
         }
-	else				// Image shorter than page, thus whitespace
-	{
-          if (doc->allocLineBuf) 
-	  {
-	    memset(lineBuf, bg_color, doc->bytesPerLine);
-            cupsRasterWritePixels(raster, lineBuf, doc->bytesPerLine);
-          }
-	}
+
+        for (unsigned int band = 0; band < doc->nbands; band ++)
+        {
+          dp = convertLine(src, lineBuf, h - 1, plane + band,
+                           copy_width,
+                           doc->bytesPerLine, doc, convert->convertCSpace);
+          cupsRasterWritePixels(raster, dp, doc->bytesPerLine);
+        }
+
+        if (src == bp)
+          bp -= image_rowsize;
       }
     }
   }
@@ -1775,27 +1782,23 @@ copy_image_rows(cups_raster_t *raster,           // I - CUPS raster output
       unsigned char *bp = colordata;
       for (unsigned int h = 0; h < doc->header.cupsHeight; h++)
       {
-        if (h < copy_height) 		// inside valid page/image area
-	{
-          if (doc->allocLineBuf)
-            memset(lineBuf, bg_color, doc->bytesPerLine);
+        unsigned char *src = bp;
 
-          for (unsigned int band = 0; band < doc->nbands; band++)
-          {
-            dp = convertLine(bp, lineBuf, h, plane + band, copy_width,
-                             doc->bytesPerLine, doc, convert->convertCSpace);
-            cupsRasterWritePixels(raster, dp, doc->bytesPerLine);
-          }
+        if (h >= copy_height)		// Image shorter than page, thus whitespace
+        {
+          src = blank;
+          memset(blank, white, image_rowsize);
+        }
+
+        for (unsigned int band = 0; band < doc->nbands; band++)
+        {
+          dp = convertLine(src, lineBuf, h, plane + band, copy_width,
+                           doc->bytesPerLine, doc, convert->convertCSpace);
+          cupsRasterWritePixels(raster, dp, doc->bytesPerLine);
+        }
+
+        if (src == bp)
           bp += image_rowsize;
-	}
-	else				// Image shorter than page, thus whitespace
-	{
-	  if (doc->allocLineBuf) 
-	  {
-	    memset(lineBuf, bg_color, doc->bytesPerLine);
-            cupsRasterWritePixels(raster, lineBuf, doc->bytesPerLine);
-          }
-	}
       }
     }
   }
@@ -1819,7 +1822,6 @@ write_page_image(cups_raster_t *raster,			// I - Cups raster output data struct
   unsigned char *lineBuf = NULL;
   unsigned int image_rowsize = 0;
   int fakeres[2];
-  int bg_color = 255;
   
   for (i = 0; i < 2; i ++)
     fakeres[i] = doc->header.HWResolution[i];
@@ -1828,8 +1830,15 @@ write_page_image(cups_raster_t *raster,			// I - Cups raster output data struct
       fakeres[i] = (int)(fakeres[i] * overspray_factor);
 
   //settin up the temporary files
-  char img_path[] = "/tmp/tempimg_XXXXXX";
-  int fd_img = mkstemp(img_path);
+  char img_path[1024];
+  int fd_img = cupsCreateTempFd(NULL, NULL, img_path, sizeof(img_path));
+  if (fd_img < 0)
+  {
+    if (doc->logfunc) doc->logfunc(doc->logdata, CF_LOGLEVEL_ERROR,
+                                   "pdftoraster: Unable to create temporary file: %s",
+                                   strerror(errno));
+    return;
+  }
   close(fd_img); // We just need the filename
  
   int ret = 0;		// exit status
@@ -1888,27 +1897,9 @@ write_page_image(cups_raster_t *raster,			// I - Cups raster output data struct
     argv[arg_index++] = "-l";
     argv[arg_index++] = page_str;
 
-    // Add the dynamic color space argument
-    switch (doc->header.cupsColorSpace)
-    {
-      case CUPS_CSPACE_W:
-      case CUPS_CSPACE_K:
-	bg_color = 0;
-      case CUPS_CSPACE_CMYK:
-	bg_color = 0;
-      case CUPS_CSPACE_SW:
-        if (doc->header.cupsBitsPerColor == 1)
-        {
-          argv[arg_index++] = "-mono";
-        }
-        else
-        {
-          argv[arg_index++] = "-gray";
-        }
-        break;
-      default:
-        break;
-    }
+    // Gray output spaces are converted from PBM/PGM, all others from PPM
+    if (doc->popplerNumColors == 1)
+      argv[arg_index++] = doc->header.cupsBitsPerColor == 1 ? "-mono" : "-gray";
 
     // Add the final arguments
     argv[arg_index++] = doc->input_filename; // The input PDF
@@ -2035,6 +2026,49 @@ write_page_image(cups_raster_t *raster,			// I - Cups raster output data struct
     return;
   }
 
+  // PBM sets a bit for black, PGM/PPM use 255 for white
+  unsigned char white = magic == '4' ? 0x00 : 0xff;
+
+  // The line converters work on whole raster lines, but pdftoppm renders
+  // at the input page's size, which can be narrower.  Pad each row with
+  // white to the full raster width.
+  if (width < doc->header.cupsWidth)
+  {
+    unsigned int rowsize = magic == '4' ? (doc->header.cupsWidth + 7) / 8 :
+                           doc->header.cupsWidth * (magic == '6' ? 3 : 1);
+    unsigned char *padded;
+
+    if (rowsize < doc->bytesPerLine)
+      rowsize = doc->bytesPerLine;
+
+    padded = malloc((size_t)rowsize * height);
+
+    if (!padded)
+    {
+      if (doc->logfunc) doc->logfunc(doc->logdata, CF_LOGLEVEL_ERROR,
+                                     "Failed to allocate padded image buffer");
+      free(colordata);
+      return;
+    }
+    memset(padded, white, (size_t)rowsize * height);
+    for (unsigned int y = 0; y < height; y ++)
+      memcpy(padded + (size_t)y * rowsize,
+             colordata + (size_t)y * image_rowsize, image_rowsize);
+    free(colordata);
+    colordata = padded;
+    image_rowsize = rowsize;
+    width = doc->header.cupsWidth;
+  }
+
+  unsigned char *blank = malloc(image_rowsize);
+  if (!blank)
+  {
+    if (doc->logfunc) doc->logfunc(doc->logdata, CF_LOGLEVEL_ERROR,
+                                   "Failed to allocate blank row");
+    free(colordata);
+    return;
+  }
+
   // Allocate line buffer if needed
   if (doc->allocLineBuf) 
   {
@@ -2044,6 +2078,7 @@ write_page_image(cups_raster_t *raster,			// I - Cups raster output data struct
       if (doc->logfunc) doc->logfunc(doc->logdata, CF_LOGLEVEL_ERROR,
                                      "Failed to allocate line buffer");
       free(colordata);
+      free(blank);
       return;
     }
   }
@@ -2056,8 +2091,9 @@ write_page_image(cups_raster_t *raster,			// I - Cups raster output data struct
   unsigned int copy_width = (width < doc->header.cupsWidth) ? width : doc->header.cupsWidth;
 
   copy_image_rows(raster, doc, convert, pageNo, colordata, image_rowsize,
-                  copy_height, copy_width, lineBuf, bg_color);
+                  copy_height, copy_width, lineBuf, blank, white);
   free(colordata);
+  free(blank);
   if (lineBuf) 
     free(lineBuf);
 }
@@ -2296,11 +2332,34 @@ out_page(pdftoraster_doc_t *doc,		// I - conversion attributes
       doc->header.ImagingBoundingBox[i] = 0;
     }
 
-  doc->bytesPerLine =
-    doc->header.cupsBytesPerLine = (doc->header.cupsBitsPerPixel *
-                                    doc->header.cupsWidth + 7) / 8;
-  if (doc->header.cupsColorOrder == CUPS_ORDER_BANDED)
-    doc->header.cupsBytesPerLine *= doc->header.cupsNumColors;
+  {
+    // doc->header.cupsBitsPerPixel and doc->header.cupsWidth are both
+    // unsigned (32-bit); a custom page size requested via job/media
+    // options together with a high printer resolution can drive cupsWidth
+    // into the tens of millions, and their product can then wrap around
+    // in 32-bit unsigned arithmetic before the +7/8 rounds it down to
+    // bytes. That would hand convert_line_chunked()/convert_line_plane()
+    // (via cfWritePixel()) a cupsBytesPerLine, and therefore a lineBuf
+    // allocation, far smaller than the row of copy_width pixels they
+    // actually write. Compute the row size in a wider type and reject the
+    // page instead of silently wrapping.
+    size_t bytes_per_line = ((size_t)doc->header.cupsBitsPerPixel *
+                              (size_t)doc->header.cupsWidth + 7) / 8;
+
+    if (doc->header.cupsColorOrder == CUPS_ORDER_BANDED)
+      bytes_per_line *= doc->header.cupsNumColors;
+
+    if (bytes_per_line > UINT_MAX)
+    {
+      if (log) log(ld, CF_LOGLEVEL_ERROR,
+                   "cfFilterPDFToRaster: Page %d: Unsupported output "
+                   "dimensions (row would need %zu bytes).",
+                   pageNo, bytes_per_line);
+      return (1);
+    }
+
+    doc->bytesPerLine = doc->header.cupsBytesPerLine = (unsigned)bytes_per_line;
+  }
 
   if (log) log(ld,CF_LOGLEVEL_DEBUG,
                "cfFilterPDFToRaster: Page %d: Dimensions: %fx%f; Bounding box: %f %f %f %f",
@@ -2455,6 +2514,8 @@ cfFilterPDFToRaster(int inputfd,            // I - File descriptor input stream
   (void)inputseekable;
   (void)parameters;
 
+  doc.logfunc = log;
+  doc.logdata = ld;
 
   cmsSetLogErrorHandler(lcms_error_handler);
     

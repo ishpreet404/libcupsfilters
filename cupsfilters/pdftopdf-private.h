@@ -67,6 +67,7 @@ typedef struct xform_page_s             // Output page
   pdfio_dict_t  *resmap[XFORM_MAX_LAYOUT];  // Resource name map
   pdfio_dict_t  *restype;               // Current resource type dictionary
   pdfio_stream_t *output;               // Output page stream
+  bool          copy_failed;            // Unable to copy a page resource?
 } xform_page_t;
 
 typedef struct xform_page_ext_s             // Output page
@@ -75,7 +76,6 @@ typedef struct xform_page_ext_s             // Output page
   pdfio_obj_t   **input;  // Input page objects
   pdfio_dict_t  *pagedict;              // Page dictionary
   pdfio_dict_t  *resdict;               // Resource dictionary
-  pdfio_dict_t  *resmap[XFORM_MAX_LAYOUT];  // Resource name map
   pdfio_dict_t  *restype;               // Current resource type dictionary
   pdfio_stream_t *output;               // Output page stream
 } xform_page_ext_t;
@@ -98,11 +98,12 @@ typedef struct xform_prepare_s          // Preparation data
   xform_page_t  outpages[XFORM_MAX_PAGES];  // Output pages
   size_t        num_layout;             // Number of layout rectangles
   pdfio_rect_t  layout[XFORM_MAX_LAYOUT]; // Layout rectangles
-  bool          use_duplex_xform;       // Use the back side transform matrix?
-  pdfio_matrix_t duplex_xform;          // Back side transform matrix
   bool 		has_form;    		// does PDF have Acroform(is flattening required?)
   bool 		has_annotations;   	// does PDF have annotations in Acroform(is flattenning required?)
   bool 		needAppearances;	// does PDF need appearances?
+  bool          auto_cropfit;         // print-scaling=auto/auto-fit resolved to
+                                      // no scaling: center pages on the media
+                                      // and crop, do not fast-copy
   char          **annotation_contents; // Annotation contents to write to page streams
   size_t        num_annotations;       // Number of annotations to write
 } xform_prepare_t;

@@ -23,18 +23,18 @@
 #include <fontconfig/fontconfig.h>
 #endif
 
-#ifndef HAVE_OPEN_MEMSTREAM
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/types.h>
 #include <sys/stat.h>
-#endif
+#include <unistd.h>
 
 #include <cups/cups.h>
 #include <cups/pwg.h>
 #include <pdfio-content.h>
 
 // Banner information flags.
-typedef enum banner_info_e
+typedef enum banner_info_e	// @private@
 {
   INFO_IMAGEABLE_AREA = 1,            // I - Imageable area
   INFO_JOB_BILLING = 1 << 1,          // I - Job billing
@@ -53,17 +53,18 @@ typedef enum banner_info_e
   INFO_PRINTER_MAKE_AND_MODEL = 1 << 14,    // I - Printer make and model
   INFO_PRINTER_NAME = 1 << 15,            // I - Printer name
   INFO_TIME_AT_CREATION = 1 << 16,        // I - Time at creation
-  INFO_TIME_AT_PROCESSING = 1 << 17       // I - Time at processing
-} banner_info_t;
+  INFO_TIME_AT_PROCESSING = 1 << 17,      // I - Time at processing
+  INFO_RULERS = 1 << 18                   // I - cm and inch rulers
+} banner_info_t;			// @private@
 
-typedef struct banner_s         // Banner data structure
+typedef struct banner_s         // Banner data structure @private@
 {
   char *template_file;      // I - Template file path
   char *header, *footer;    // I - Header and footer text
   unsigned infos;           // I - Banner information flags
 } banner_t;
 
-typedef struct banner_font_s
+typedef struct banner_font_s	// @private@
 {
 #ifdef HAVE_FONTCONFIG
   FcPattern *pattern;
@@ -75,7 +76,7 @@ typedef struct banner_font_s
 #  define BANNER_MAX_FONTS 32
 #endif
 
-typedef struct banner_fonts_s
+typedef struct banner_fonts_s	// @private@
 {
   iterate_data_t *iterate_helper;
   cf_logfunc_t log;
@@ -189,6 +190,8 @@ parse_show(char *s,
       info |= INFO_TIME_AT_CREATION;
     else if (!strcasecmp(tok, "time-at-processing"))
       info |= INFO_TIME_AT_PROCESSING;
+    else if (!strcasecmp(tok, "rulers"))
+      info |= INFO_RULERS;
     else if (log)
       log(ld, CF_LOGLEVEL_ERROR, "cfFilterBannerToPDF: error: unknown value for 'Show': %s\n", tok);
   }
@@ -198,17 +201,116 @@ parse_show(char *s,
 
 static char *
 template_path(const char *name,
-	      const char *datadir)
+	      const char *datadir,
+	      cf_logfunc_t log,
+	      void *ld)
 {
-  char *result;
+  char real_datadir[PATH_MAX];
+  char full_path[PATH_MAX];
+  char real_template[PATH_MAX];
+  const char *resolved_datadir = datadir;
+  char datadir_buf[PATH_MAX];
+  struct stat st;
+  size_t dlen;
 
-  if (name[0] == '/')
-    return (strdup(name));
+  if (!name || !name[0])
+  {
+    if (log)
+      log(ld, CF_LOGLEVEL_ERROR,
+	  "cfFilterBannerToPDF: Empty template name specified.");
+    return (NULL);
+  }
 
-  result = malloc(strlen(datadir) + strlen(name) + 2);
-  sprintf(result, "%s/%s", datadir, name);
+  // Reject directory separators and navigation
+  if (name[0] == '/' || strchr(name, '/') != NULL || strchr(name, '\\') != NULL)
+  {
+    if (log)
+      log(ld, CF_LOGLEVEL_ERROR,
+	  "cfFilterBannerToPDF: Invalid template name \"%s\": directory separators not allowed.",
+	  name);
+    return (NULL);
+  }
 
-  return (result);
+  if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+  {
+    if (log)
+      log(ld, CF_LOGLEVEL_ERROR,
+	  "cfFilterBannerToPDF: Invalid template name \"%s\".",
+	  name);
+    return (NULL);
+  }
+
+  // Determine template data directory
+  if (!resolved_datadir || !resolved_datadir[0])
+  {
+    const char *env = getenv("CUPS_DATADIR");
+    if (env && env[0])
+    {
+      snprintf(datadir_buf, sizeof(datadir_buf), "%s/data", env);
+      resolved_datadir = datadir_buf;
+    }
+    else
+    {
+#ifdef BANNERTOPDF_DATADIR
+      resolved_datadir = BANNERTOPDF_DATADIR;
+#else
+      resolved_datadir = "/usr/share/cups/data";
+#endif
+    }
+  }
+
+  // Resolve canonical path of datadir
+  if (realpath(resolved_datadir, real_datadir) == NULL)
+  {
+    if (log)
+      log(ld, CF_LOGLEVEL_ERROR,
+	  "cfFilterBannerToPDF: Template directory \"%s\" not found: %s",
+	  resolved_datadir, strerror(errno));
+    return (NULL);
+  }
+
+  // Construct full candidate path
+  if (snprintf(full_path, sizeof(full_path), "%s/%s", real_datadir, name) >= (int)sizeof(full_path))
+  {
+    if (log)
+      log(ld, CF_LOGLEVEL_ERROR,
+	  "cfFilterBannerToPDF: Template path too long.");
+    return (NULL);
+  }
+
+  // Resolve canonical path of template
+  if (realpath(full_path, real_template) == NULL)
+  {
+    if (log)
+      log(ld, CF_LOGLEVEL_ERROR,
+	  "cfFilterBannerToPDF: Template file \"%s\" not found in \"%s\": %s",
+	  name, real_datadir, strerror(errno));
+    return (NULL);
+  }
+
+  // Ensure canonical template file is strictly within canonical datadir
+  dlen = strlen(real_datadir);
+  if (strncmp(real_template, real_datadir, dlen) != 0 ||
+      real_template[dlen] != '/')
+  {
+    if (log)
+      log(ld, CF_LOGLEVEL_ERROR,
+	  "cfFilterBannerToPDF: Template \"%s\" resolves outside template directory.",
+	  name);
+    return (NULL);
+  }
+
+  // Ensure it is a regular file
+  if (stat(real_template, &st) != 0 || !S_ISREG(st.st_mode))
+  {
+    if (log)
+      log(ld, CF_LOGLEVEL_ERROR,
+	  "cfFilterBannerToPDF: Template \"%s\" is not a regular file.",
+	  name);
+    return (NULL);
+  }
+
+  return (strdup(real_template));
 }
 
 static banner_t *
@@ -289,7 +391,15 @@ banner_new_from_file(const char *filename,
 	key ++;
 
     if (!banner->template_file && !strcasecmp(key, "template"))
-      banner->template_file = template_path(value, datadir);
+    {
+      if ((banner->template_file = template_path(value, datadir, log, ld)) == NULL)
+      {
+	if (log)
+	  log(ld, CF_LOGLEVEL_ERROR,
+	      "cfFilterBannerToPDF: Failed to load template \"%s\"", value);
+	goto out;
+      }
+    }
     else if (!banner->header && !strcasecmp(key, "header"))
       banner->header = strdup(value);
     else if (!banner->footer && !strcasecmp(key, "footer"))
@@ -329,8 +439,13 @@ banner_new_from_file(const char *filename,
   {
     if (ispdf)
       banner->template_file = strdup(filename);
-    else
-      banner->template_file = template_path("default.pdf", datadir);
+    else if ((banner->template_file = template_path("default.pdf", datadir, log, ld)) == NULL)
+    {
+      if (log)
+	log(ld, CF_LOGLEVEL_ERROR,
+	    "cfFilterBannerToPDF: Failed to load default template \"default.pdf\"");
+      goto out;
+    }
   }
   if (!gotinfos)
   {
@@ -343,6 +458,11 @@ banner_new_from_file(const char *filename,
   free(line);
   if (f)
     fclose(f);
+  if (banner && !banner->template_file)
+  {
+    banner_free(banner);
+    banner = NULL;
+  }
   // cppcheck-suppress memleak
   return (banner);
 }
@@ -685,12 +805,80 @@ info_line_time(FILE *s,
     info_line(s, font_context, key, "unknown");
 }
 
+//
+// 'draw_rulers()' - Draw cm and inch rulers in real size along the left
+//                   and bottom edges of the imageable area, so one can
+//                   see whether the page prints in original size.
+//
+
+static void
+draw_rulers(FILE *s,
+	    const float *limits)	// I - Imageable area (left, bottom,
+					//     right, top)
+{
+  float x0 = limits[0] + 18.0,		// Zero point of both rulers
+	y0 = limits[1] + 18.0,
+	xlen = limits[2] - 6.0 - x0,	// Lengths of the rulers
+	ylen = limits[3] - 6.0 - y0,
+	pos, len, w;
+  int	i;
+
+  fputs("q\n0 0 0 RG\n0.3 w\n", s);
+  fprintf(s, "%.2f %.2f m %.2f %.2f l\n", x0, y0, x0 + xlen, y0);
+  fprintf(s, "%.2f %.2f m %.2f %.2f l\n", x0, y0, x0, y0 + ylen);
+
+  // mm ticks above and right of the base lines
+  for (i = 1; (pos = i * 72.0 / 25.4) <= xlen || pos <= ylen; i ++)
+  {
+    len = (i % 10 == 0 ? 8.0 : i % 5 == 0 ? 5.0 : 3.0);
+    if (pos <= xlen)
+      fprintf(s, "%.2f %.2f m %.2f %.2f l\n", x0 + pos, y0, x0 + pos, y0 + len);
+    if (pos <= ylen)
+      fprintf(s, "%.2f %.2f m %.2f %.2f l\n", x0, y0 + pos, x0 + len, y0 + pos);
+  }
+
+  // 1/8 inch ticks below and left of the base lines
+  for (i = 1; (pos = i * 9.0) <= xlen || pos <= ylen; i ++)
+  {
+    len = (i % 8 == 0 ? 8.0 : i % 4 == 0 ? 6.0 : i % 2 == 0 ? 4.5 : 3.0);
+    if (pos <= xlen)
+      fprintf(s, "%.2f %.2f m %.2f %.2f l\n", x0 + pos, y0, x0 + pos, y0 - len);
+    if (pos <= ylen)
+      fprintf(s, "%.2f %.2f m %.2f %.2f l\n", x0, y0 + pos, x0 - len, y0 + pos);
+  }
+  fputs("S\n", s);
+
+  // Numbers, a digit of 6 pt Courier is 3.6 pt wide
+  fputs("BT\n/bannertopdf-font 6 Tf\n", s);
+  fprintf(s, "1 0 0 1 %.2f %.2f Tm (cm) Tj\n", x0 + 5.5, y0 + 9.0);
+  fprintf(s, "1 0 0 1 %.2f %.2f Tm (in) Tj\n", x0 + 2.0, y0 - 14.0);
+  for (i = 1; (pos = i * 72.0 / 2.54) <= xlen || pos <= ylen; i ++)
+  {
+    w = (i < 10 ? 3.6 : 7.2);
+    if (pos <= xlen)
+      fprintf(s, "1 0 0 1 %.2f %.2f Tm (%d) Tj\n", x0 + pos - w / 2, y0 + 9.0, i);
+    if (pos <= ylen)
+      fprintf(s, "1 0 0 1 %.2f %.2f Tm (%d) Tj\n", x0 + 9.0, y0 + pos - 2.0, i);
+  }
+  for (i = 1; (pos = i * 72.0) <= xlen || pos <= ylen; i ++)
+  {
+    w = (i < 10 ? 3.6 : 7.2);
+    if (pos <= xlen)
+      fprintf(s, "1 0 0 1 %.2f %.2f Tm (%d) Tj\n", x0 + pos - w / 2, y0 - 14.0, i);
+    if (pos <= ylen)
+      fprintf(s, "1 0 0 1 %.2f %.2f Tm (%d) Tj\n", x0 - 10.0 - w, y0 + pos - 2.0, i);
+  }
+  fputs("ET\nQ\n", s);
+}
+
 static const char *
 human_time(const char *timestamp)
 {
   time_t time;
   int size = sizeof(char) * 40;
   char *buf = malloc(size);
+  if (!buf)
+    return (NULL);
   strcpy(buf, "unknown");
 
   if (timestamp)
@@ -914,11 +1102,13 @@ generate_banner_pdf(banner_t *banner,
   {
     if (log) log(ld, CF_LOGLEVEL_ERROR,
 		 "PDF template must exist and contain exactly 1 page: %s",
-		 banner->template_file);
+		 banner->template_file ? banner->template_file :
+		 "(no template directory given)");
     return (1);
   }
 
-  iterate_data_t *iterate_helper = (iterate_data_t *)malloc(sizeof(iterate_data_t));
+  iterate_data_t iteration = { 0 };
+  iterate_data_t *iterate_helper = &iteration;
   output_doc = cfCopyPDFdoc(input_doc, outputfp, iterate_helper);
   font_context.iterate_helper = iterate_helper;
   font_context.log = log;
@@ -986,6 +1176,9 @@ generate_banner_pdf(banner_t *banner,
 	    media_limits[3] - media_limits[1] - 2.0);
     fprintf(s, "Q\n");
   }
+
+  if (banner->infos & INFO_RULERS)
+    draw_rulers(s, media_limits);
 
   fprintf(s, "%f 0 0 %f 0 0 cm\n", page_scale, page_scale);
 
@@ -1117,14 +1310,14 @@ generate_banner_pdf(banner_t *banner,
   if (fstat(fileno(s), &st) < 0)
   {
     if (log)
-      log(ld, CF_LOGLEVEL_ERROR, "cfFilterBannerToPDF: Cannot fstat(): %s\n", , strerror(errno));
+      log(ld, CF_LOGLEVEL_ERROR, "cfFilterBannerToPDF: Cannot fstat(): %s\n", strerror(errno));
     return (1);
   }
   fseek(s, 0L, SEEK_SET);
   if ((buf = malloc(st.st_size + 1)) == NULL)
   {
     if (log)
-      log(ld, CF_LOGLEVEL_ERROR, "cfFilterBannerToPDF: Cannot malloc(): %s\n", , strerror(errno));
+      log(ld, CF_LOGLEVEL_ERROR, "cfFilterBannerToPDF: Cannot malloc(): %s\n", strerror(errno));
     return (1);
   }
   size_t nbytes = fread(buf, 1, st.st_size, s);
@@ -1183,7 +1376,6 @@ generate_banner_pdf(banner_t *banner,
   }
 
   free(buf);
-  free(iterate_helper);
   cfPDFFree(input_doc);
   cfPDFFree(output_doc);
   return (0);
@@ -1276,6 +1468,10 @@ cfFilterBannerToPDF(int inputfd,         // I - File descriptor input stream
 	    "cfFilterBannerToPDF: Unable to open output data stream.");
     }
 
+    if (options)
+      cupsFreeOptions(num_options, options);
+    unlink(tempfile);
+
     if (inputfp)
       fclose(inputfp);
 
@@ -1293,6 +1489,10 @@ cfFilterBannerToPDF(int inputfd,         // I - File descriptor input stream
   {
     if (log)
       log(ld, CF_LOGLEVEL_ERROR, "cfFilterBannerToPDF: Could not read banner file");
+
+    if (options)
+      cupsFreeOptions(num_options, options);
+    unlink(tempfile);
 
     if (inputfp)
       fclose(inputfp);

@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+#include <cups/cups.h>
+#include <cupsfilters/libcups2-private.h>
 
 #include "pdf.h"
 
@@ -53,6 +56,9 @@ make_real_box(float values[4])  // I - Dimensions of the box in a float array
 cf_pdf_t*					  // O - Pointer to cf_pdf_t struct
 cfPDFLoadTemplate(const char *filename) 	// I - Filename of the PDF file
 {
+  if (!filename || !filename[0])
+    return (NULL);
+
   // open pdf file from filename
   pdfio_file_t *pdf = pdfioFileOpen(filename, NULL, NULL, NULL, NULL);
 
@@ -70,7 +76,9 @@ cfPDFLoadTemplate(const char *filename) 	// I - Filename of the PDF file
 }
 
 //
-// 'cf_pdf_write()' - helper which writes the PDF file to a FILE*
+// 'cf_pdf_write_cb()' - helper which writes the PDF file to a FILE*
+//
+// @private@
 //
 
 ssize_t                                 // O - Number of bytes written
@@ -105,7 +113,7 @@ cfCopyPDFdoc(cf_pdf_t *input_doc,     // I - Pointer to input PDF file
 // 'cfPDFFree()' - Free pointer used by PDF object
 //
 
-void 				  // O - void
+void
 cfPDFFree(cf_pdf_t *pdf) 	// I - pointer to the cf_pdf_t struct to free
 {
   if (pdf) 
@@ -141,12 +149,14 @@ int 				  // O - Number of pages or -1 on error
 cfPDFPagesFP(FILE *file) 	// I - File pointer of PDF
 {
   // Convert the FILE to a temporary file, as PDFio doesn't open PDF without path
-  char temp_filename[] = "/tmp/pdf-file-XXXXXX";
-  int temp_fd = mkstemp(temp_filename);
+  char temp_filename[1024];
+  int temp_fd = cupsCreateTempFd(NULL, NULL, temp_filename,
+				 sizeof(temp_filename));
 
   if (temp_fd == -1) 
   {
-    fprintf(stderr, "mkstemp: Could not create temporary file\n");
+    fprintf(stderr, "cfPDFPagesFP: Could not create temporary file: %s\n",
+	    strerror(errno));
     return (-1);
   }
 
@@ -307,12 +317,18 @@ cfPDFPrependStream1(cf_pdf_t *pdf,		// I - Pointer to PDF file
     if ((st = pdfioPageOpenStream(page, i, true)) != NULL)
     {
       fprintf(stderr, "DEBUG: Opened stream %u\n", (unsigned)i + 1);
+
+      // Separate this stream from the previous content so tokens at the
+      // boundary don't merge (e.g. "Q" + "Q" -> "QQ", Issue #293)...
+      pdfioStreamPuts(new_stream, "\n");
+
       while ((bytes = pdfioStreamRead(st, buffer, sizeof(buffer))) > 0)
       {
         pdfioStreamWrite(new_stream, buffer, (size_t)bytes);
       }
+
+      pdfioStreamClose(st);
     }
-    pdfioStreamClose(st);
   }
 
   pdfioStreamClose(new_stream);

@@ -38,7 +38,7 @@
 #define PDF_MAX_CHECK_COMMENT_LINES	20
 
 // Ghostscript document type.
-typedef enum gs_doc_e
+typedef enum gs_doc_e	// @private@
 {
   GS_DOC_TYPE_PDF,      // PDF document
   GS_DOC_TYPE_PS,       // PostScript document
@@ -46,10 +46,10 @@ typedef enum gs_doc_e
   GS_DOC_TYPE_UNKNOWN   // Unknown document type
 } gs_doc_t;
 
-typedef cups_page_header_t gs_page_header;
+typedef cups_page_header_t gs_page_header;	// @private@
 
 // Ghostscript halftone type.
-typedef enum cups_halftone_type_e
+typedef enum cups_halftone_type_e	// @private@
 {
   HALFTONE_DEFAULT,         // Default halftone type
   HALFTONE_STOCHASTIC,      // Stochastic halftone type
@@ -106,16 +106,13 @@ static const char *ht_spot_functions[] =
 // install them in different places, so we locate them ourselves.
 //
 
-typedef struct ocr_settings_s           // Resolved OCR settings
+typedef struct ocr_settings_s           // Resolved OCR settings @private@
 {
   char language[256];                   // Tesseract language(s), "eng+deu"
   int engine;                           // -dOCREngine, -1 = not set
-  int pdfa;                             // -dPDFA, 0 = plain PDF
   int fallback;                         // 1 = raster-only PDF on failure
   int resolution;                       // dpi, 0 = use Raster header
   char tessdata_dir[1024];              // Directory with *.traineddata
-  int num_extra_args;                   // Extra Ghostscript arguments
-  const char * const *extra_args;
 } ocr_settings_t;
 
 static const char *ocr_tessdata_candidates[] =
@@ -141,14 +138,13 @@ ocr_option_is_true(const char *t)       // I - Option value
 
 
 //
-// 'ocr_resolve_settings()' - Determine the OCR settings from parameters,
-//                            job options, and defaults (in this order)
+// 'ocr_resolve_settings()' - Determine the OCR settings from the job
+//                            options and the defaults
 //
 
 static void
-ocr_resolve_settings(cf_filter_data_t *data,            // I - Job data
-		     const cf_filter_ghostscript_ocr_params_t *p, // I - Params
-		     ocr_settings_t *s)                 // O - Settings
+ocr_resolve_settings(cf_filter_data_t *data, // I - Job data
+		     ocr_settings_t *s)      // O - Settings
 {
   const char *t;
   int num_options = data ? data->num_options : 0;
@@ -166,36 +162,12 @@ ocr_resolve_settings(cf_filter_data_t *data,            // I - Job data
     strncpy(s->language, t, sizeof(s->language) - 1);
   if ((t = cupsGetOption("ocr-engine", num_options, options)) != NULL)
     s->engine = atoi(t);
-  if ((t = cupsGetOption("ocr-pdfa", num_options, options)) != NULL)
-    s->pdfa = atoi(t);
   if ((t = cupsGetOption("ocr-fallback", num_options, options)) != NULL)
     s->fallback = ocr_option_is_true(t);
   if ((t = cupsGetOption("ocr-resolution", num_options, options)) != NULL)
     s->resolution = atoi(t);
   if ((t = cupsGetOption("ocr-tessdata-dir", num_options, options)) != NULL)
     strncpy(s->tessdata_dir, t, sizeof(s->tessdata_dir) - 1);
-
-  // Explicit parameters
-  if (p)
-  {
-    if (p->language && p->language[0])
-      strncpy(s->language, p->language, sizeof(s->language) - 1);
-    if (p->engine >= 0)
-      s->engine = p->engine;
-    if (p->pdfa >= 0)
-      s->pdfa = p->pdfa;
-    if (p->fallback >= 0)
-      s->fallback = p->fallback;
-    if (p->resolution > 0)
-      s->resolution = p->resolution;
-    if (p->tessdata_dir && p->tessdata_dir[0])
-      strncpy(s->tessdata_dir, p->tessdata_dir, sizeof(s->tessdata_dir) - 1);
-    if (p->num_extra_args > 0 && p->extra_args)
-    {
-      s->num_extra_args = p->num_extra_args;
-      s->extra_args = p->extra_args;
-    }
-  }
 
   // The language string goes onto the command line and into file names
   for (q = s->language; *q; q ++)
@@ -204,8 +176,6 @@ ocr_resolve_settings(cf_filter_data_t *data,            // I - Job data
       *q = '_';
   if (s->engine > 3)
     s->engine = -1;
-  if (s->pdfa != 0 && s->pdfa != 1 && s->pdfa != 2 && s->pdfa != 3)
-    s->pdfa = 0;
   if (s->resolution < 0)
     s->resolution = 0;
 }
@@ -827,6 +797,7 @@ gs_spawn (const char *filename,
 {
   char *argument;
   char buf[BUFSIZ];
+  char gspath[1024];
   char **gsargv;
   const char* apos;
   int infds[2], errfds[2];
@@ -844,6 +815,12 @@ gs_spawn (const char *filename,
   // call
   numargs = cupsArrayGetCount(gs_args);
   gsargv = calloc(numargs + 1, sizeof(char *));
+  if (!gsargv)
+  {
+    if (log) log(ld, CF_LOGLEVEL_ERROR,
+		 "cfFilterGhostscript: Unable to allocate argument array");
+    return (1);
+  }
   for (argument = (char *)cupsArrayGetFirst(gs_args), i = 0; argument;
        argument = (char *)cupsArrayGetNext(gs_args), i++)
     gsargv[i] = argument;
@@ -996,7 +973,11 @@ gs_spawn (const char *filename,
     }
 
     // Execute Ghostscript command line ...
-    execvpe(filename, gsargv, envp);
+    // execvpe() is a GNU extension, search $PATH ourselves like CUPS does
+    if (!strchr(filename, '/') &&
+	cupsFileFind(filename, getenv("PATH"), 1, gspath, sizeof(gspath)))
+      filename = gspath;
+    execve(filename, gsargv, envp);
     if (log) log(ld, CF_LOGLEVEL_ERROR,
 		 "cfFilterGhostscript: Unable to launch Ghostscript: %s: %s",
 		 filename, strerror(errno));
@@ -1151,9 +1132,8 @@ gs_spawn (const char *filename,
 }
 
 //
-// 'ghostscript_filter()' - Common worker of cfFilterGhostscript() and
-//                          cfFilterGhostscriptOCR(): Use Ghostscript for
-//                          print/scan data conversions
+// 'ghostscript_filter()' - Worker of cfFilterGhostscript(): Use
+//                          Ghostscript for print/scan data conversions
 //
 
 static int                                  // O - Error status
@@ -1162,11 +1142,12 @@ ghostscript_filter(int inputfd,            // I - File descriptor input stream
 		   int inputseekable,      // I - Is input stream seekable?
 		   cf_filter_data_t *data, // I - Job and printer data
 		   cf_filter_out_format_t outformat, // I - Output format
-		   const cf_filter_ghostscript_ocr_params_t *ocr_params,
-                                           // I - OCR parameters or NULL
-		   int scan_mode)          // I - Input is a scan: Keep pages
+		   int scan_mode,          // I - Input is a scan: Keep pages
                                            //     as they are, no printer
                                            //     margins
+		   int ocr_by_type)        // I - OCR selected via content
+                                           //     type: PostScript input is
+                                           //     only converted to PDF
 {
   cf_filter_out_format_t hdr_outformat;   // Output format as seen by the
                                           // Raster header helpers
@@ -1245,12 +1226,11 @@ ghostscript_filter(int inputfd,            // I - File descriptor input stream
   // to raster-only PDF or fail
   if (outformat == CF_FILTER_OUT_FORMAT_PDF_OCR)
   {
-    ocr_resolve_settings(data, ocr_params, &ocr);
+    ocr_resolve_settings(data, &ocr);
     if (log) log(ld, CF_LOGLEVEL_DEBUG,
-		 "cfFilterGhostscript: OCR: language=%s engine=%d pdfa=%d "
+		 "cfFilterGhostscript: OCR: language=%s engine=%d "
 		 "fallback=%d resolution=%d",
-		 ocr.language, ocr.engine, ocr.pdfa, ocr.fallback,
-		 ocr.resolution);
+		 ocr.language, ocr.engine, ocr.fallback, ocr.resolution);
     if (ocr_check_available(&ocr, log, ld))
       ocr_active = 1;
     else if (ocr.fallback)
@@ -1489,6 +1469,33 @@ ghostscript_filter(int inputfd,            // I - File descriptor input stream
       if (log) log(ld, CF_LOGLEVEL_ERROR,
 		   "cfFilterGhostscript: Can't detect file type");
       goto out;
+    }
+
+    // OCR selected via the content type and PostScript input: This is
+    // the first step of a PostScript -> pdftopdf -> OCR chain, so only
+    // convert to PDF, the OCR is done by the later run on the PDF
+    if (ocr_active && ocr_by_type && doc_type == GS_DOC_TYPE_PS)
+    {
+      if (log) log(ld, CF_LOGLEVEL_DEBUG,
+		   "cfFilterGhostscript: PostScript input, converting to PDF "
+		   "without OCR");
+      outformat = CF_FILTER_OUT_FORMAT_PDF;
+      hdr_outformat = CF_FILTER_OUT_FORMAT_PDF;
+      ocr_active = 0;
+      scan_mode = 0;
+      if (ocr_tempfd >= 0)
+      {
+	close(ocr_tempfd);
+	ocr_tempfd = -1;
+	unlink(ocr_tempfile);
+	ocr_tempfile[0] = '\0';
+      }
+      if (retry_fd >= 0)
+      {
+	close(retry_fd);
+	retry_fd = -1;
+      }
+      gs_outfd = outputfd;
     }
 
     if (doc_type == GS_DOC_TYPE_PDF)
@@ -1897,14 +1904,6 @@ ghostscript_filter(int inputfd,            // I - File descriptor input stream
 	  snprintf(tmpstr, sizeof(tmpstr), "-dOCREngine=%d", ocr.engine);
 	  cupsArrayAdd(gs_args, strdup(tmpstr));
 	}
-	if (ocr.pdfa > 0)
-	{
-	  snprintf(tmpstr, sizeof(tmpstr), "-dPDFA=%d", ocr.pdfa);
-	  cupsArrayAdd(gs_args, strdup(tmpstr));
-	}
-	for (i = 0; i < ocr.num_extra_args; i ++)
-	  if (ocr.extra_args[i] && ocr.extra_args[i][0])
-	    cupsArrayAdd(gs_args, strdup(ocr.extra_args[i]));
       }
     }
 
@@ -2016,6 +2015,20 @@ ghostscript_filter(int inputfd,            // I - File descriptor input stream
 
   // get all the data from the header and pass it to ghostscript
   header_to_gs_args(&h, gs_args, hdr_outformat, pxlcolor);
+
+  // Enable anti-aliasing for 8-bit+ raster output; Ghostscript rejects
+  // AlphaBits on vector devices (pdfwrite, pxlmono/pxlcolor) and it does
+  // not help 1-bit/low-bit-depth dithered output.
+  if (((outformat == CF_FILTER_OUT_FORMAT_CUPS_RASTER ||
+	outformat == CF_FILTER_OUT_FORMAT_PWG_RASTER ||
+	outformat == CF_FILTER_OUT_FORMAT_APPLE_RASTER) &&
+       h.cupsBitsPerColor >= 8) ||
+      outformat == CF_FILTER_OUT_FORMAT_PCLM ||
+      outformat == CF_FILTER_OUT_FORMAT_PDF_IMAGE)
+  {
+    cupsArrayAdd(gs_args, strdup("-dGraphicsAlphaBits=4"));
+    cupsArrayAdd(gs_args, strdup("-dTextAlphaBits=4"));
+  }
 
   // CUPS Raster versions: 2 = compressed; 3 = uncompressed
   // Requires Ghostscript 10.00.0 or later
@@ -2483,7 +2496,7 @@ ghostscript_filter(int inputfd,            // I - File descriptor input stream
       {
 	// The nested call reads retry_fd and closes it and outputfd
 	status = ghostscript_filter(retry_fd, outputfd, 1, data,
-				    CF_FILTER_OUT_FORMAT_PDF_IMAGE, NULL, 1);
+				    CF_FILTER_OUT_FORMAT_PDF_IMAGE, 1, 0);
 	retry_fd = -1;
 	outputfd_closed = 1;
       }
@@ -2576,29 +2589,10 @@ cfFilterGhostscript(int inputfd,            // I - File descriptor input stream
   }
 
   return (ghostscript_filter(inputfd, outputfd, inputseekable, data,
-			     outformat, NULL,
+			     outformat,
+			     outformat == CF_FILTER_OUT_FORMAT_PDF_OCR,
+			     !parameters &&
 			     outformat == CF_FILTER_OUT_FORMAT_PDF_OCR));
-}
-
-
-//
-// 'cfFilterGhostscriptOCR()' - Filter function to turn scans into
-//                              searchable PDFs using Ghostscript's OCR
-//                              output devices
-//
-
-int                                         // O - Error status
-cfFilterGhostscriptOCR(int inputfd,         // I - File descriptor input stream
-		       int outputfd,        // I - File descriptor output stream
-		       int inputseekable,   // I - Is input stream seekable?
-		       cf_filter_data_t *data, // I - Job and printer data
-		       void *parameters)    // I - cf_filter_ghostscript_ocr_params_t*
-                                            //     or NULL
-{
-  return (ghostscript_filter(inputfd, outputfd, inputseekable, data,
-			     CF_FILTER_OUT_FORMAT_PDF_OCR,
-			     (const cf_filter_ghostscript_ocr_params_t *)
-			     parameters, 1));
 }
 
 
@@ -2611,7 +2605,6 @@ int                                         // O - 1 if available, 0 if not
 cfFilterGhostscriptOCRAvailable(
     cf_filter_data_t *data,                 // I - Job data (options, logging)
                                             //     or NULL
-    const cf_filter_ghostscript_ocr_params_t *params, // I - Parameters or NULL
     char *tessdata_dir,                     // O - Directory of language data
                                             //     or NULL
     size_t tessdata_dir_size)               // I - Size of tessdata_dir buffer
@@ -2621,7 +2614,7 @@ cfFilterGhostscriptOCRAvailable(
   void *ld = data ? data->logdata : NULL;
 
 
-  ocr_resolve_settings(data, params, &ocr);
+  ocr_resolve_settings(data, &ocr);
   if (!ocr_check_available(&ocr, log, ld))
     return (0);
 
