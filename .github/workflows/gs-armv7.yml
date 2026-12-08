@@ -1,0 +1,46 @@
+name: Ghostscript PDF writer on armv7
+
+on:
+  push:
+    branches:
+      - ci-debug-armv7
+  workflow_dispatch:
+
+jobs:
+  emulated-armv7:
+    name: armv7 under QEMU (as the CI does now)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: uraimo/run-on-arch-action@v3
+        with:
+          arch: armv7
+          distro: ubuntu24.04
+          githubToken: ${{ github.token }}
+          install: |
+            apt-get update --fix-missing -y
+            DEBIAN_FRONTEND=noninteractive apt-get install -y ghostscript poppler-utils qpdf
+          run: |
+            sh ci/gs-check.sh
+
+  native-armv7:
+    name: armv7 native (32-bit container on the arm64 runner)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker run --rm --platform linux/arm/v7 -v "$PWD:/src" -w /src arm32v7/ubuntu:24.04 sh -c '
+            apt-get update -y >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y ghostscript poppler-utils qpdf >/dev/null
+            sh ci/gs-check.sh'
+
+  native-arm64:
+    name: arm64 native (control)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -y >/dev/null && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ghostscript poppler-utils qpdf >/dev/null
+          sh ci/gs-check.sh
